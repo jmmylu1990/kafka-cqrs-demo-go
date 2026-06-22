@@ -1,0 +1,7 @@
+server:
+  name: "order-service"
+  port: 8081
+
+log:
+  level: "info"
+  filename: "logs/order-service.log"

@@ -1,0 +1,40 @@
+package config
+
+import (
+	"fmt"
+
+	"github.com/spf13/viper"
+)
+
+type Configuration struct {
+	Server ServerConfiguration `mapstructure:"server"`
+	Log    LogConfiguration    `mapstructure:"log"`
+}
+
+type ServerConfiguration struct {
+	Name string `mapstructure:"name"`
+	Port int    `mapstructure:"port"`
+}
+
+type LogConfiguration struct {
+	Level    string `mapstructure:"level"`
+	Filename string `mapstructure:"filename"`
+}
+
+// LoadConfiguration 從給定的檔案路徑載入組態設定
+func LoadConfiguration(path string) (*Configuration, error) {
+	v := viper.New()
+	v.SetConfigFile(path)
+	v.AutomaticEnv()
+
+	if err := v.ReadInConfig(); err != nil {
+		return nil, fmt.Errorf("failed to read configuration file: %w", err)
+	}
+
+	var config Configuration
+	if err := v.Unmarshal(&config); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal configuration: %w", err)
+	}
+
+	return &config, nil
+}

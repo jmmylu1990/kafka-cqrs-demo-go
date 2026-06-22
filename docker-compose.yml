@@ -1,0 +1,105 @@
+version: '3.8'
+
+services:
+  mysql:
+    image: mysql:8.0
+    container_name: go-mysql
+    restart: always
+    environment:
+      MYSQL_ROOT_PASSWORD: password
+      MYSQL_DATABASE: go_database
+    ports:
+      - "3307:3306"
+    volumes:
+      - mysql_data:/var/lib/mysql
+    networks:
+      - go-network
+
+  redis:
+    image: redis:7.2-alpine
+    container_name: go-redis
+    restart: always
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    command: redis-server --appendonly yes
+    networks:
+      - go-network
+
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.5.0
+    container_name: go-zookeeper
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    networks:
+      - go-network
+
+  kafka:
+    image: confluentinc/cp-kafka:7.5.0
+    container_name: go-kafka
+    ports:
+      - "9092:9092"
+    depends_on:
+      - zookeeper
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: 'zookeeper:2181'
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_INTERNAL:PLAINTEXT
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://localhost:9092,PLAINTEXT_INTERNAL://kafka:29092
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+    networks:
+      - go-network
+
+  kafka-ui:
+    image: provectuslabs/kafka-ui:latest
+    container_name: go-kafka-ui
+    ports:
+      - "8080:8080"
+    depends_on:
+      - kafka
+    environment:
+      KAFKA_CLUSTERS_0_NAME: local
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:29092
+      KAFKA_CLUSTERS_0_ZOOKEEPER: zookeeper:2181
+    networks:
+      - go-network
+
+  # 🚀 Go 分散式交易管理器 (DTM Server)
+  dtm:
+    image: yedf/dtm:latest
+    container_name: go-dtm
+    restart: always
+    ports:
+      - "36789:36789" # HTTP
+      - "36790:36790" # gRPC
+    depends_on:
+      - mysql
+    environment:
+      - DTM_DB_DRIVER=mysql
+      - DTM_DB_DSN=root:password@tcp(mysql:3306)/go_database?charset=utf8mb4&parseTime=True&loc=Local
+    networks:
+      - go-network
+
+  # 🔍 全鏈路追蹤 (Jaeger)
+  jaeger:
+    image: jaegertracing/all-in-one:latest
+    container_name: go-jaeger
+    restart: always
+    ports:
+      - "16686:16686" # Web UI
+      - "4317:4317"   # OTLP gRPC
+      - "4318:4318"   # OTLP HTTP
+    networks:
+      - go-network
+
+volumes:
+  mysql_data:
+  redis_data:
+
+networks:
+  go-network:
+    name: go-microservices-network
