@@ -2,10 +2,16 @@ package main
 
 import (
 	"flag"
+	"fmt"
 	"log"
 
 	"github.com/vanliou/kafka-cqrs-demo-go/internal/common/config"
+	commonDb "github.com/vanliou/kafka-cqrs-demo-go/internal/common/db"
 	commonLog "github.com/vanliou/kafka-cqrs-demo-go/internal/common/log"
+	orderController "github.com/vanliou/kafka-cqrs-demo-go/internal/order/controller"
+	orderData "github.com/vanliou/kafka-cqrs-demo-go/internal/order/data"
+	"github.com/vanliou/kafka-cqrs-demo-go/internal/order/server"
+	orderService "github.com/vanliou/kafka-cqrs-demo-go/internal/order/service"
 	"go.uber.org/zap"
 )
 
@@ -27,5 +33,25 @@ func main() {
 	defer logger.Sync()
 
 	zap.L().Info("logger successfully initialized", zap.String("service", cfg.Server.Name))
-	zap.L().Info("Commit 1 completed successfully!")
+
+	// 3. 連線 MySQL GORM
+	database, err := commonDb.InitDB(&cfg.MySQL)
+	if err != nil {
+		zap.L().Fatal("failed to initialize mysql connection", zap.Error(err))
+	}
+	zap.L().Info("mysql database connection successfully established!")
+
+	// 4. 手動相依性注入 (DIP - 依賴反轉原則)
+	orderRepo := orderData.NewOrderRepo(database)
+	productRepo := orderData.NewProductRepo(database)
+	orderSvc := orderService.NewOrderService(orderRepo, productRepo)
+	orderCtrl := orderController.NewOrderController(orderSvc)
+
+	// 5. 啟動 HTTP 伺服器
+	router := server.InitHTTPServer(orderCtrl)
+	addr := fmt.Sprintf(":%d", cfg.Server.Port)
+	zap.L().Info("starting http server...", zap.String("address", addr))
+	if err := router.Run(addr); err != nil {
+		zap.L().Fatal("failed to run gin http server", zap.Error(err))
+	}
 }
