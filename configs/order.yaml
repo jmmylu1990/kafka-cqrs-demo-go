@@ -2,6 +2,13 @@ server:
   name: "order-service"
   port: 8081
 
+mysql:
+  host: "localhost"
+  port: 3307
+  user: "root"
+  password: "password"
+  dbname: "go_database"
+
 log:
   level: "info"
   filename: "logs/order-service.log"

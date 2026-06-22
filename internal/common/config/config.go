@@ -8,12 +8,21 @@ import (
 
 type Configuration struct {
 	Server ServerConfiguration `mapstructure:"server"`
+	MySQL  MySQLConfiguration  `mapstructure:"mysql"`
 	Log    LogConfiguration    `mapstructure:"log"`
 }
 
 type ServerConfiguration struct {
 	Name string `mapstructure:"name"`
 	Port int    `mapstructure:"port"`
+}
+
+type MySQLConfiguration struct {
+	Host     string `mapstructure:"host"`
+	Port     int    `mapstructure:"port"`
+	User     string `mapstructure:"user"`
+	Password string `mapstructure:"password"`
+	DBName   string `mapstructure:"dbname"`
 }
 
 type LogConfiguration struct {
