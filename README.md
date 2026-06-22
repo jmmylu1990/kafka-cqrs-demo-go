@@ -4,7 +4,7 @@
 
 專案旨在實現高併發、事件驅動的 CQRS 架構與 Saga 分散式事務控制。為了向面試官展示漸進式重構的過程，本專案將採用演進式開發，逐步引入 ORM、快取防護、Kafka 非同步同步及 DTM Saga。
 
-目前專案處於**第三階段：MVC 基礎 Gin REST API 實現 (同步 MySQL CRUD)**。
+目前專案處於**第四階段：整合 Redis 快取與 DCL 防護 (Cache-Aside)**。
 
 ---
 
@@ -13,6 +13,7 @@
 * **語言與運行環境**：Go (1.25+)
 * **網頁核心框架**：Gin (HTTP RESTful API)
 * **資料持久化**：MySQL (GORM)
+* **快取與高併發防護**：Redis (go-redis) + Redsync 分散式鎖 (DCL 防擊穿、空值防穿透)
 * **組態設定管理**：Viper
 * **結構化日誌**：Zap Logger
 
@@ -32,21 +33,22 @@
     ├── common          # 通用模組
     │   ├── config      # Viper 參數載入器
     │   ├── db          # MySQL GORM 連線與資料模型定義
-    │   └── log         # Zap 全域日誌配置
-    └── order           # 訂單領域模組 (當前使用 Controller-Service-Repository 結構)
+    │   ├── log         # Zap 全域日誌配置
+    │   └── redis       # Redis 客戶端連線池與 Redsync 分散式鎖
+    └── order           # 訂單領域模組 (Controller-Service-Repository 結構)
         ├── biz         # 業務介面與 DTO 結構定義 (DIP)
-        ├── controller  # HTTP 控制器 (處理請求綁定與 JSON 回應)
+        ├── controller  # HTTP 控制器 (處理請求與 JSON 回應)
         ├── data        # GORM 資料庫操作實作 (Repository)
         ├── server      # Gin HTTP 路由設定
-        └── service     # 訂單與庫存核心業務邏輯 (Service)
+        └── service     # 訂單與庫存核心業務邏輯 (加上快取 Cache-Aside 模式)
 ```
 
 ---
 
 ## 本地開發與快速啟動
 
-### 1. 啟動基礎設施 (MySQL)
-確保 MySQL 容器已正常運行在 `3307` 埠口：
+### 1. 啟動基礎設施 (MySQL & Redis)
+確保 MySQL (3307 埠) 與 Redis (6379 埠) 容器已正常運行：
 ```bash
 docker compose up -d
 ```
@@ -65,36 +67,26 @@ go run cmd/order-service/main.go
 
 ---
 
-## API 測試流程 (當前同步 CRUD 模式)
+## API 測試與快取驗證流程 (當前快取防護模式)
 
-### 1. 查詢商品初始可用庫存
+### 1. 查詢商品庫存 (首問 - 觸發快取未命中與 DCL 資料庫加載)
+當 Redis 中尚無此商品快取時，首次查詢會觸發 DCL (Double-Checked Locking) 機制，利用 Redsync 獲取分佈式鎖，並穿透查詢 MySQL：
 ```bash
 curl -i http://localhost:8081/api/products/PROD-001/stock
 ```
-*預期：`stock: 100`, `reservedStock: 0`*
+*控制台會輸出：`[DCL] Redis 快取未命中且已獲取鎖，嘗試從 MySQL 查詢商品庫存`*
 
-### 2. 建立新訂單 (同步扣減庫存)
-```bash
-curl -i -X POST http://localhost:8081/api/orders \
-  -H "Content-Type: application/json" \
-  -d '{
-    "productId": "PROD-001",
-    "quantity": 2,
-    "price": 100,
-    "userId": "USER-001"
-  }'
-```
-*預期：返回 `"status": "PENDING_PAYMENT"` 及自動生成的 `"orderId"`*
-
-### 3. 再次查詢庫存 (驗證庫存已被同步扣減)
+### 2. 重複查詢商品庫存 (快取命中)
+再次執行查詢，此時資料直接從 Redis 快取返回，不會再穿透查詢資料庫，且不輸出任何 MySQL 查詢日誌：
 ```bash
 curl -i http://localhost:8081/api/products/PROD-001/stock
 ```
-*預期：`stock: 98`, `reservedStock: 0` (同步模式下直接扣除可用庫存，無預留狀態)*
+*預期：超快返回 `"stock": 90` 數據，此時不印出任何 DCL 日誌*
 
-### 4. 查詢訂單詳情
-請將 `<ORDER_ID>` 替換為步驟 2 中獲得的 UUID：
+### 3. 惡意查詢不存在商品 (驗證防快取穿透)
+向 API 發送查詢不存在的商品 ID：
 ```bash
-curl -i http://localhost:8081/api/orders/<ORDER_ID>
+curl -i http://localhost:8081/api/products/NON-EXISTENT/stock
 ```
-*預期：返回包含商品、價格、購買數量、建立時間與 `status: "PENDING_PAYMENT"` 的訂單完整 JSON 資料*
+*首次查詢：會穿透查詢資料庫，發現無此資料後在 Redis 中寫入 `"NULL"` 快取並設定短效 5 分鐘 TTL。*
+*再次查詢：會立刻觸發空值攔截，直接返回 `{"error":"product not found (cached)"}`，成功防禦快取穿透攻擊。*

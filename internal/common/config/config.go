@@ -9,6 +9,7 @@ import (
 type Configuration struct {
 	Server ServerConfiguration `mapstructure:"server"`
 	MySQL  MySQLConfiguration  `mapstructure:"mysql"`
+	Redis  RedisConfiguration  `mapstructure:"redis"`
 	Log    LogConfiguration    `mapstructure:"log"`
 }
 
@@ -23,6 +24,13 @@ type MySQLConfiguration struct {
 	User     string `mapstructure:"user"`
 	Password string `mapstructure:"password"`
 	DBName   string `mapstructure:"dbname"`
+}
+
+type RedisConfiguration struct {
+	Host     string `mapstructure:"host"`
+	Port     int    `mapstructure:"port"`
+	Password string `mapstructure:"password"`
+	DB       int    `mapstructure:"db"`
 }
 
 type LogConfiguration struct {

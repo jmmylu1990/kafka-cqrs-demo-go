@@ -8,6 +8,7 @@ import (
 	"github.com/vanliou/kafka-cqrs-demo-go/internal/common/config"
 	commonDb "github.com/vanliou/kafka-cqrs-demo-go/internal/common/db"
 	commonLog "github.com/vanliou/kafka-cqrs-demo-go/internal/common/log"
+	commonRedis "github.com/vanliou/kafka-cqrs-demo-go/internal/common/redis"
 	orderController "github.com/vanliou/kafka-cqrs-demo-go/internal/order/controller"
 	orderData "github.com/vanliou/kafka-cqrs-demo-go/internal/order/data"
 	"github.com/vanliou/kafka-cqrs-demo-go/internal/order/server"
@@ -41,13 +42,24 @@ func main() {
 	}
 	zap.L().Info("mysql database connection successfully established!")
 
-	// 4. 手動相依性注入 (DIP - 依賴反轉原則)
+	// 4. 連線 Redis 客戶端
+	redisClient, err := commonRedis.InitRedisClient(&cfg.Redis)
+	if err != nil {
+		zap.L().Fatal("failed to initialize redis client", zap.Error(err))
+	}
+	defer redisClient.Close()
+	zap.L().Info("redis client connection successfully established!")
+
+	// 5. 初始化 Redsync 分散式鎖管理器
+	rs := commonRedis.InitRedsync(redisClient)
+
+	// 6. 手動相依性注入 (DIP - 依賴反轉原則)
 	orderRepo := orderData.NewOrderRepo(database)
 	productRepo := orderData.NewProductRepo(database)
-	orderSvc := orderService.NewOrderService(orderRepo, productRepo)
+	orderSvc := orderService.NewOrderService(orderRepo, productRepo, redisClient, rs)
 	orderCtrl := orderController.NewOrderController(orderSvc)
 
-	// 5. 啟動 HTTP 伺服器
+	// 7. 啟動 HTTP 伺服器
 	router := server.InitHTTPServer(orderCtrl)
 	addr := fmt.Sprintf(":%d", cfg.Server.Port)
 	zap.L().Info("starting http server...", zap.String("address", addr))

@@ -9,6 +9,12 @@ mysql:
   password: "password"
   dbname: "go_database"
 
+redis:
+  host: "localhost"
+  port: 6379
+  password: ""
+  db: 0
+
 log:
   level: "info"
   filename: "logs/order-service.log"
