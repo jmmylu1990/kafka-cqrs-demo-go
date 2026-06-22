@@ -4,7 +4,7 @@
 
 專案旨在實現高併發、事件驅動的 CQRS 架構與 Saga 分散式事務控制。為了向面試官展示漸進式重構的過程，本專案將採用演進式開發，逐步引入 ORM、快取防護、Kafka 非同步同步及 DTM Saga。
 
-目前專案處於**第四階段：整合 Redis 快取與 DCL 防護 (Cache-Aside)**。
+目前專案處於**第五階段：singleflight 單機併發合併優化**。
 
 ---
 
@@ -13,7 +13,9 @@
 * **語言與運行環境**：Go (1.25+)
 * **網頁核心框架**：Gin (HTTP RESTful API)
 * **資料持久化**：MySQL (GORM)
-* **快取與高併發防護**：Redis (go-redis) + Redsync 分散式鎖 (DCL 防擊穿、空值防穿透)
+* **快取與高併發防護**：
+  * Redis (go-redis) + Redsync 分散式鎖 (DCL 防擊穿、空值防穿透)
+  * Go 標準庫 `singleflight` (單機併發請求合併)
 * **組態設定管理**：Viper
 * **結構化日誌**：Zap Logger
 
@@ -40,7 +42,7 @@
         ├── controller  # HTTP 控制器 (處理請求與 JSON 回應)
         ├── data        # GORM 資料庫操作實作 (Repository)
         ├── server      # Gin HTTP 路由設定
-        └── service     # 訂單與庫存核心業務邏輯 (加上快取 Cache-Aside 模式)
+        └── service     # 訂單與庫存核心業務邏輯 (支援 Cache-Aside 與 singleflight)
 ```
 
 ---
@@ -90,3 +92,20 @@ curl -i http://localhost:8081/api/products/NON-EXISTENT/stock
 ```
 *首次查詢：會穿透查詢資料庫，發現無此資料後在 Redis 中寫入 `"NULL"` 快取並設定短效 5 分鐘 TTL。*
 *再次查詢：會立刻觸發空值攔截，直接返回 `{"error":"product not found (cached)"}`，成功防禦快取穿透攻擊。*
+
+### 4. 驗證單機併發請求合併 (singleflight)
+在高併發場景下，若多個協程同時請求同一個快取未命中的 Key：
+您可以使用專案內的併發測試腳本：
+```bash
+# 同時對 PROD-001 發起 5 個併發查詢
+bash scratch/test_concurrency.sh
+```
+*控制台會輸出類似以下的日誌，顯示 5 個請求被 `singleflight` 合併為 1 次分散式鎖與資料庫查詢，其餘 4 個請求直接共享成果返回：*
+```text
+INFO service/order.go:207 [DCL-Singleflight] 本機商品庫存併發合併成功，僅單個協程搶分散式鎖並查詢 MySQL {"productId": "PROD-001"}
+INFO service/order.go:222 [DCL] 從 MySQL 讀取成功並已回寫 Redis 快取 {"productId": "PROD-001", "ttl": 1800}
+INFO service/order.go:237 [Singleflight] 商品庫存查詢成功共享了其他協程的結果 (無查資料庫與加鎖開銷) {"productId": "PROD-001"}
+INFO service/order.go:237 [Singleflight] 商品庫存查詢成功共享了其他協程的結果 (無查資料庫與加鎖開銷) {"productId": "PROD-001"}
+INFO service/order.go:237 [Singleflight] 商品庫存查詢成功共享了其他協程的結果 (無查資料庫與加鎖開銷) {"productId": "PROD-001"}
+INFO service/order.go:237 [Singleflight] 商品庫存查詢成功共享了其他協程的結果 (無查資料庫與加鎖開銷) {"productId": "PROD-001"}
+```
