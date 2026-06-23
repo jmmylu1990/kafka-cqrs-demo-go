@@ -11,6 +11,13 @@ type Configuration struct {
 	MySQL  MySQLConfiguration  `mapstructure:"mysql"`
 	Redis  RedisConfiguration  `mapstructure:"redis"`
 	Log    LogConfiguration    `mapstructure:"log"`
+	Kafka  KafkaConfiguration  `mapstructure:"kafka"`
+}
+
+type KafkaConfiguration struct {
+	Brokers []string `mapstructure:"brokers"`
+	Topic   string   `mapstructure:"topic"`
+	GroupID string   `mapstructure:"groupId"`
 }
 
 type ServerConfiguration struct {

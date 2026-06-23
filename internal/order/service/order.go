@@ -12,6 +12,7 @@ import (
 	"github.com/go-redsync/redsync/v4"
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
+	"github.com/segmentio/kafka-go"
 	"github.com/vanliou/kafka-cqrs-demo-go/internal/common/db"
 	"github.com/vanliou/kafka-cqrs-demo-go/internal/order/biz"
 	orderData "github.com/vanliou/kafka-cqrs-demo-go/internal/order/data"
@@ -24,6 +25,7 @@ type OrderService struct {
 	productRepo biz.ProductRepo
 	redisClient *redis.Client
 	rs          *redsync.Redsync
+	kafkaWriter *kafka.Writer
 	sfGroup     singleflight.Group
 }
 
@@ -33,16 +35,18 @@ func NewOrderService(
 	productRepo biz.ProductRepo,
 	redisClient *redis.Client,
 	rs *redsync.Redsync,
+	kafkaWriter *kafka.Writer,
 ) *OrderService {
 	return &OrderService{
 		orderRepo:   orderRepo,
 		productRepo: productRepo,
 		redisClient: redisClient,
 		rs:          rs,
+		kafkaWriter: kafkaWriter,
 	}
 }
 
-// CreateOrder 執行原子預扣快取庫存、同步建立訂單與 DB 庫存預留更新
+// CreateOrder 執行原子預扣快取庫存並將訂單事件發送至 Kafka (異步 CQRS 落庫)
 func (s *OrderService) CreateOrder(ctx context.Context, req *biz.CreateOrderRequest) (*biz.CreateOrderResponse, error) {
 	orderID := uuid.New().String()
 
@@ -51,36 +55,41 @@ func (s *OrderService) CreateOrder(ctx context.Context, req *biz.CreateOrderRequ
 		return nil, fmt.Errorf("failed to reserve stock in cache: %w", err)
 	}
 
-	// 2. 更新 DB 庫存為預留狀態並寫入明細 (DB 事務)
-	if err := s.productRepo.ReserveStockSync(ctx, req.ProductID, req.Quantity, orderID); err != nil {
-		// DB 庫存預留失敗，執行 Redis 補償釋放
+	// 2. 將訂單事件發送至 Kafka
+	event := &biz.OrderCreatedEvent{
+		OrderID:   orderID,
+		ProductID: req.ProductID,
+		Quantity:  req.Quantity,
+		Price:     req.Price,
+		UserID:    req.UserID,
+		Timestamp: time.Now(),
+	}
+
+	eventBytes, err := json.Marshal(event)
+	if err != nil {
+		// 序列化失敗，執行 Redis 補償釋放
 		_ = s.releaseStockInCache(ctx, req.ProductID, req.Quantity)
-		return nil, fmt.Errorf("failed to reserve stock in DB: %w", err)
+		return nil, fmt.Errorf("failed to marshal order created event: %w", err)
 	}
 
-	// 3. 建立訂單紀錄，初始狀態為 PENDING_PAYMENT
-	order := &db.Order{
-		OrderID:    orderID,
-		ProductID:  req.ProductID,
-		Quantity:   req.Quantity,
-		Price:      req.Price,
-		Status:     "PENDING_PAYMENT",
-		CreateTime: time.Now(),
-		UserID:     req.UserID,
+	msg := kafka.Message{
+		Key:   []byte(orderID),
+		Value: eventBytes,
 	}
 
-	if err := s.orderRepo.Create(ctx, order); err != nil {
-		// 訂單寫入失敗，回滾 DB 庫存與 Redis 快取庫存
-		_ = s.productRepo.ReleaseStockSync(ctx, req.ProductID, req.Quantity, orderID)
+	if err := s.kafkaWriter.WriteMessages(ctx, msg); err != nil {
+		// Kafka 發送失敗，執行 Redis 補償釋放
 		_ = s.releaseStockInCache(ctx, req.ProductID, req.Quantity)
-		return nil, fmt.Errorf("failed to save order: %w", err)
+		return nil, fmt.Errorf("failed to publish order created event: %w", err)
 	}
 
-	// 4. 返回商業 DTO 回應
+	zap.L().Info("[CQRS] 下單成功，快取已扣減且已發送異步落庫事件", zap.String("orderId", orderID), zap.String("productId", req.ProductID))
+
+	// 3. 返回商業 DTO 回應
 	return &biz.CreateOrderResponse{
 		OrderID: orderID,
-		Status:  order.Status,
-		Message: "訂單建立成功，待付款",
+		Status:  "PENDING_PAYMENT",
+		Message: "訂單建立成功，待付款 (CQRS 異步處理中)",
 	}, nil
 }
 

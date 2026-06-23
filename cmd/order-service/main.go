@@ -8,6 +8,7 @@ import (
 
 	"github.com/vanliou/kafka-cqrs-demo-go/internal/common/config"
 	commonDb "github.com/vanliou/kafka-cqrs-demo-go/internal/common/db"
+	commonKafka "github.com/vanliou/kafka-cqrs-demo-go/internal/common/kafka"
 	commonLog "github.com/vanliou/kafka-cqrs-demo-go/internal/common/log"
 	commonRedis "github.com/vanliou/kafka-cqrs-demo-go/internal/common/redis"
 	orderController "github.com/vanliou/kafka-cqrs-demo-go/internal/order/controller"
@@ -54,10 +55,22 @@ func main() {
 	// 5. 初始化 Redsync 分散式鎖管理器
 	rs := commonRedis.InitRedsync(redisClient)
 
+	// 5.1 初始化 Kafka Topic、Writer 與 Reader
+	if err := commonKafka.InitKafkaTopic(&cfg.Kafka); err != nil {
+		zap.L().Fatal("failed to initialize kafka topic", zap.Error(err))
+	}
+	kafkaWriter := commonKafka.NewKafkaWriter(&cfg.Kafka)
+	defer kafkaWriter.Close()
+	zap.L().Info("kafka writer successfully initialized!")
+
+	kafkaReader := commonKafka.NewKafkaReader(&cfg.Kafka)
+	defer kafkaReader.Close()
+	zap.L().Info("kafka reader successfully initialized!")
+
 	// 6. 手動相依性注入 (DIP - 依賴反轉原則)
 	orderRepo := orderData.NewOrderRepo(database)
 	productRepo := orderData.NewProductRepo(database)
-	orderSvc := orderService.NewOrderService(orderRepo, productRepo, redisClient, rs)
+	orderSvc := orderService.NewOrderService(orderRepo, productRepo, redisClient, rs, kafkaWriter)
 	orderCtrl := orderController.NewOrderController(orderSvc)
 
 	// 6.1 啟動時執行熱點商品預熱
@@ -66,6 +79,12 @@ func main() {
 	} else {
 		zap.L().Info("successfully prewarmed hot products stock in Redis!")
 	}
+
+	// 6.2 啟動背景 Kafka 異步落庫消費者
+	eventConsumer := server.NewOrderEventConsumer(kafkaReader, orderRepo, productRepo)
+	consumerCtx, cancelConsumer := context.WithCancel(context.Background())
+	defer cancelConsumer()
+	go eventConsumer.Start(consumerCtx)
 
 	// 7. 啟動 HTTP 伺服器
 	router := server.InitHTTPServer(orderCtrl)

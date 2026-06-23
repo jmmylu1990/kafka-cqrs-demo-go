@@ -18,3 +18,9 @@ redis:
 log:
   level: "info"
   filename: "logs/order-service.log"
+
+kafka:
+  brokers:
+    - "127.0.0.1:9092"
+  topic: "order-events"
+  groupId: "order-group"
