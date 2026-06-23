@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"time"
 
 	"github.com/vanliou/kafka-cqrs-demo-go/internal/common/config"
 	commonDb "github.com/vanliou/kafka-cqrs-demo-go/internal/common/db"
@@ -13,6 +14,7 @@ import (
 	commonRedis "github.com/vanliou/kafka-cqrs-demo-go/internal/common/redis"
 	orderController "github.com/vanliou/kafka-cqrs-demo-go/internal/order/controller"
 	orderData "github.com/vanliou/kafka-cqrs-demo-go/internal/order/data"
+	"github.com/vanliou/kafka-cqrs-demo-go/internal/order/scheduler"
 	"github.com/vanliou/kafka-cqrs-demo-go/internal/order/server"
 	orderService "github.com/vanliou/kafka-cqrs-demo-go/internal/order/service"
 	"go.uber.org/zap"
@@ -70,7 +72,8 @@ func main() {
 	// 6. 手動相依性注入 (DIP - 依賴反轉原則)
 	orderRepo := orderData.NewOrderRepo(database)
 	productRepo := orderData.NewProductRepo(database)
-	orderSvc := orderService.NewOrderService(orderRepo, productRepo, redisClient, rs, kafkaWriter)
+	outboxRepo := orderData.NewOutboxRepo(database)
+	orderSvc := orderService.NewOrderService(orderRepo, productRepo, outboxRepo, redisClient, rs)
 	orderCtrl := orderController.NewOrderController(orderSvc)
 
 	// 6.1 啟動時執行熱點商品預熱
@@ -80,7 +83,13 @@ func main() {
 		zap.L().Info("successfully prewarmed hot products stock in Redis!")
 	}
 
-	// 6.2 啟動背景 Kafka 異步落庫消費者
+	// 6.2 啟動背景可靠發件箱 Outbox Publisher
+	outboxPublisher := scheduler.NewOutboxPublisher(outboxRepo, kafkaWriter, rs, 500*time.Millisecond)
+	publisherCtx, cancelPublisher := context.WithCancel(context.Background())
+	defer cancelPublisher()
+	go outboxPublisher.Start(publisherCtx)
+
+	// 6.3 啟動背景 Kafka 異步落庫消費者 (CQRS 讀端)
 	eventConsumer := server.NewOrderEventConsumer(kafkaReader, orderRepo, productRepo)
 	consumerCtx, cancelConsumer := context.WithCancel(context.Background())
 	defer cancelConsumer()

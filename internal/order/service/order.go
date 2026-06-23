@@ -12,7 +12,6 @@ import (
 	"github.com/go-redsync/redsync/v4"
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
-	"github.com/segmentio/kafka-go"
 	"github.com/vanliou/kafka-cqrs-demo-go/internal/common/db"
 	"github.com/vanliou/kafka-cqrs-demo-go/internal/order/biz"
 	orderData "github.com/vanliou/kafka-cqrs-demo-go/internal/order/data"
@@ -23,9 +22,9 @@ import (
 type OrderService struct {
 	orderRepo   biz.OrderRepo
 	productRepo biz.ProductRepo
+	outboxRepo  biz.OutboxRepo
 	redisClient *redis.Client
 	rs          *redsync.Redsync
-	kafkaWriter *kafka.Writer
 	sfGroup     singleflight.Group
 }
 
@@ -33,20 +32,20 @@ type OrderService struct {
 func NewOrderService(
 	orderRepo biz.OrderRepo,
 	productRepo biz.ProductRepo,
+	outboxRepo biz.OutboxRepo,
 	redisClient *redis.Client,
 	rs *redsync.Redsync,
-	kafkaWriter *kafka.Writer,
 ) *OrderService {
 	return &OrderService{
 		orderRepo:   orderRepo,
 		productRepo: productRepo,
+		outboxRepo:  outboxRepo,
 		redisClient: redisClient,
 		rs:          rs,
-		kafkaWriter: kafkaWriter,
 	}
 }
 
-// CreateOrder 執行原子預扣快取庫存並將訂單事件發送至 Kafka (異步 CQRS 落庫)
+// CreateOrder 執行原子預扣快取庫存並雙寫發件箱紀錄至 MySQL (可靠發件箱模式)
 func (s *OrderService) CreateOrder(ctx context.Context, req *biz.CreateOrderRequest) (*biz.CreateOrderResponse, error) {
 	orderID := uuid.New().String()
 
@@ -55,7 +54,7 @@ func (s *OrderService) CreateOrder(ctx context.Context, req *biz.CreateOrderRequ
 		return nil, fmt.Errorf("failed to reserve stock in cache: %w", err)
 	}
 
-	// 2. 將訂單事件發送至 Kafka
+	// 2. 將訂單事件封裝成 JSON payload
 	event := &biz.OrderCreatedEvent{
 		OrderID:   orderID,
 		ProductID: req.ProductID,
@@ -72,24 +71,32 @@ func (s *OrderService) CreateOrder(ctx context.Context, req *biz.CreateOrderRequ
 		return nil, fmt.Errorf("failed to marshal order created event: %w", err)
 	}
 
-	msg := kafka.Message{
-		Key:   []byte(orderID),
-		Value: eventBytes,
+	// 3. 寫入可靠發件箱 t_outbox 表，初始狀態為 PENDING
+	outbox := &db.Outbox{
+		ID:           orderID,
+		Topic:        "order-events",
+		MessageKey:   orderID,
+		Payload:      string(eventBytes),
+		Status:       "PENDING",
+		RetryCount:   0,
+		ErrorMessage: "",
+		CreateTime:   time.Now(),
+		UpdateTime:   time.Now(),
 	}
 
-	if err := s.kafkaWriter.WriteMessages(ctx, msg); err != nil {
-		// Kafka 發送失敗，執行 Redis 補償釋放
+	if err := s.outboxRepo.Save(ctx, outbox); err != nil {
+		// MySQL 寫入失敗，執行 Redis 補償釋放
 		_ = s.releaseStockInCache(ctx, req.ProductID, req.Quantity)
-		return nil, fmt.Errorf("failed to publish order created event: %w", err)
+		return nil, fmt.Errorf("failed to save outbox event: %w", err)
 	}
 
-	zap.L().Info("[CQRS] 下單成功，快取已扣減且已發送異步落庫事件", zap.String("orderId", orderID), zap.String("productId", req.ProductID))
+	zap.L().Info("[Outbox] 下單成功，快取已扣減且已寫入可靠發件箱", zap.String("orderId", orderID), zap.String("productId", req.ProductID))
 
-	// 3. 返回商業 DTO 回應
+	// 4. 返回商業 DTO 回應
 	return &biz.CreateOrderResponse{
 		OrderID: orderID,
 		Status:  "PENDING_PAYMENT",
-		Message: "訂單建立成功，待付款 (CQRS 異步處理中)",
+		Message: "訂單建立成功，待付款 (可靠非同步同步中)",
 	}, nil
 }
 

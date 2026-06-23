@@ -22,6 +22,13 @@ type ProductRepo interface {
 	ReleaseStockSync(ctx context.Context, productID string, quantity int, orderID string) error
 }
 
+// OutboxRepo 定義可靠發件箱資料庫存取介面
+type OutboxRepo interface {
+	Save(ctx context.Context, outbox *db.Outbox) error
+	GetPendingEvents(ctx context.Context, limit int) ([]*db.Outbox, error)
+	Update(ctx context.Context, outbox *db.Outbox) error
+}
+
 // CreateOrderRequest 建立訂單的請求結構體
 type CreateOrderRequest struct {
 	ProductID string `json:"productId" binding:"required"`
