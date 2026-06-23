@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"log"
@@ -58,6 +59,13 @@ func main() {
 	productRepo := orderData.NewProductRepo(database)
 	orderSvc := orderService.NewOrderService(orderRepo, productRepo, redisClient, rs)
 	orderCtrl := orderController.NewOrderController(orderSvc)
+
+	// 6.1 啟動時執行熱點商品預熱
+	if err := orderSvc.PrewarmHotProducts(context.Background()); err != nil {
+		zap.L().Error("failed to prewarm hot products stock", zap.Error(err))
+	} else {
+		zap.L().Info("successfully prewarmed hot products stock in Redis!")
+	}
 
 	// 7. 啟動 HTTP 伺服器
 	router := server.InitHTTPServer(orderCtrl)

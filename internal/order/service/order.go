@@ -14,6 +14,7 @@ import (
 	"github.com/redis/go-redis/v9"
 	"github.com/vanliou/kafka-cqrs-demo-go/internal/common/db"
 	"github.com/vanliou/kafka-cqrs-demo-go/internal/order/biz"
+	orderData "github.com/vanliou/kafka-cqrs-demo-go/internal/order/data"
 	"go.uber.org/zap"
 	"golang.org/x/sync/singleflight"
 )
@@ -38,20 +39,26 @@ func NewOrderService(
 		productRepo: productRepo,
 		redisClient: redisClient,
 		rs:          rs,
-		// sfGroup 會自動初始化為其零值
 	}
 }
 
-// CreateOrder 執行同步建立訂單與扣減庫存
+// CreateOrder 執行原子預扣快取庫存、同步建立訂單與 DB 庫存預留更新
 func (s *OrderService) CreateOrder(ctx context.Context, req *biz.CreateOrderRequest) (*biz.CreateOrderResponse, error) {
 	orderID := uuid.New().String()
 
-	// 1. 同步扣減可用庫存 (後續 Commit 會改為 Redis Lua 原子操作)
-	if err := s.productRepo.DecreaseStockSync(ctx, req.ProductID, req.Quantity); err != nil {
-		return nil, fmt.Errorf("failed to decrease stock: %w", err)
+	// 1. 在 Redis 進行原子庫存預留 (含冷熱快取載入與 DCL)
+	if err := s.reserveStockWithCache(ctx, req.ProductID, req.Quantity); err != nil {
+		return nil, fmt.Errorf("failed to reserve stock in cache: %w", err)
 	}
 
-	// 2. 建立訂單紀錄，初始狀態為 PENDING_PAYMENT
+	// 2. 更新 DB 庫存為預留狀態並寫入明細 (DB 事務)
+	if err := s.productRepo.ReserveStockSync(ctx, req.ProductID, req.Quantity, orderID); err != nil {
+		// DB 庫存預留失敗，執行 Redis 補償釋放
+		_ = s.releaseStockInCache(ctx, req.ProductID, req.Quantity)
+		return nil, fmt.Errorf("failed to reserve stock in DB: %w", err)
+	}
+
+	// 3. 建立訂單紀錄，初始狀態為 PENDING_PAYMENT
 	order := &db.Order{
 		OrderID:    orderID,
 		ProductID:  req.ProductID,
@@ -63,10 +70,13 @@ func (s *OrderService) CreateOrder(ctx context.Context, req *biz.CreateOrderRequ
 	}
 
 	if err := s.orderRepo.Create(ctx, order); err != nil {
+		// 訂單寫入失敗，回滾 DB 庫存與 Redis 快取庫存
+		_ = s.productRepo.ReleaseStockSync(ctx, req.ProductID, req.Quantity, orderID)
+		_ = s.releaseStockInCache(ctx, req.ProductID, req.Quantity)
 		return nil, fmt.Errorf("failed to save order: %w", err)
 	}
 
-	// 3. 返回商業 DTO 回應
+	// 4. 返回商業 DTO 回應
 	return &biz.CreateOrderResponse{
 		OrderID: orderID,
 		Status:  order.Status,
@@ -154,7 +164,7 @@ func (s *OrderService) GetProductStock(ctx context.Context, productID string) (*
 	stockKey := "{product:" + productID + "}:stock"
 	reservedKey := "{product:" + productID + "}:reserved"
 
-	// 1. 嘗試從 Redis 讀取可用庫存
+	// 1. 嘗試從 Redis 讀取可用庫存與預留庫存
 	stockVal, err1 := s.redisClient.Get(ctx, stockKey).Result()
 	if err1 == nil {
 		if stockVal == "NULL" {
@@ -214,8 +224,17 @@ func (s *OrderService) GetProductStock(ctx context.Context, productID string) (*
 			return nil, err
 		}
 
-		// 2.4 寫入 Redis 快取，設定 30 分鐘 TTL (後續 Commit 會改為熱點商品預熱與冷商品載入策略)
-		ttl := time.Minute * 30
+		// 2.4 寫入 Redis 快取，依商品冷熱屬性決定快取生命週期 (TTL)
+		var ttl time.Duration
+		if inv.IsHot {
+			// 熱點商品給予 1 天 (24 小時) + 隨機抖動 TTL
+			jitter := time.Duration(rand.Intn(7200)) * time.Second
+			ttl = time.Hour*24 + jitter
+		} else {
+			// 冷商品給予 60 秒短效 TTL
+			ttl = time.Second * 60
+		}
+
 		_ = s.redisClient.Set(ctx, stockKey, inv.Stock, ttl).Err()
 		_ = s.redisClient.Set(ctx, reservedKey, inv.ReservedStock, ttl).Err()
 
@@ -238,4 +257,158 @@ func (s *OrderService) GetProductStock(ctx context.Context, productID string) (*
 	}
 
 	return v.(*biz.ProductStockResponse), nil
+}
+
+// PrewarmHotProducts 預熱熱點商品庫存快取 (1天 TTL)
+func (s *OrderService) PrewarmHotProducts(ctx context.Context) error {
+	hotProducts, err := s.productRepo.ListHotProducts(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to list hot products from DB: %w", err)
+	}
+
+	zap.L().Info("開始預熱熱點商品庫存快取...", zap.Int("count", len(hotProducts)))
+
+	for _, p := range hotProducts {
+		stockKey := "{product:" + p.ProductID + "}:stock"
+		reservedKey := "{product:" + p.ProductID + "}:reserved"
+
+		// 熱點商品 1 天 TTL + 隨機抖動 (0~2小時)
+		jitter := time.Duration(rand.Intn(7200)) * time.Second
+		ttl := time.Hour*24 + jitter
+
+		if err := s.redisClient.Set(ctx, stockKey, p.Stock, ttl).Err(); err != nil {
+			return fmt.Errorf("failed to prewarm stock for %s: %w", p.ProductID, err)
+		}
+		if err := s.redisClient.Set(ctx, reservedKey, p.ReservedStock, ttl).Err(); err != nil {
+			return fmt.Errorf("failed to prewarm reserved stock for %s: %w", p.ProductID, err)
+		}
+
+		zap.L().Info("已預熱熱點商品庫存",
+			zap.String("productId", p.ProductID),
+			zap.Int("stock", p.Stock),
+			zap.Int("reserved", p.ReservedStock),
+			zap.Duration("ttl", ttl),
+		)
+	}
+
+	return nil
+}
+
+// reserveStockWithCache 於 Redis 快取中原子預扣可用庫存
+func (s *OrderService) reserveStockWithCache(ctx context.Context, productID string, quantity int) error {
+	stockKey := "{product:" + productID + "}:stock"
+	reservedKey := "{product:" + productID + "}:reserved"
+
+	// 1. 執行 Lua 預留腳本
+	res, err := orderData.ReserveScript.Run(ctx, s.redisClient, []string{stockKey, reservedKey}, quantity).Result()
+	if err != nil {
+		return fmt.Errorf("failed to execute reserve Lua script: %w", err)
+	}
+
+	status := res.(int64)
+	if status == 1 {
+		return nil // 預留成功
+	}
+	if status == 0 {
+		return errors.New("insufficient stock in cache") // 庫存不足
+	}
+
+	// status == -1: 快取未命中，需要從 DB 載入 (DCL) 並重試
+	return s.loadAndRetryReserve(ctx, productID, quantity)
+}
+
+// loadAndRetryReserve 分散式鎖定從資料庫載入庫存快取並重試 Lua 預留
+func (s *OrderService) loadAndRetryReserve(ctx context.Context, productID string, quantity int) error {
+	lockKey := "lock:product:" + productID
+	mutex := s.rs.NewMutex(lockKey, redsync.WithExpiry(time.Second*5))
+	if err := mutex.LockContext(ctx); err != nil {
+		return fmt.Errorf("failed to acquire lock for loading stock: %w", err)
+	}
+	defer mutex.UnlockContext(ctx)
+
+	// 雙重檢查：再次呼叫 Lua 預留腳本
+	stockKey := "{product:" + productID + "}:stock"
+	reservedKey := "{product:" + productID + "}:reserved"
+	res, err := orderData.ReserveScript.Run(ctx, s.redisClient, []string{stockKey, reservedKey}, quantity).Result()
+	if err == nil {
+		status := res.(int64)
+		if status == 1 {
+			return nil
+		}
+		if status == 0 {
+			return errors.New("insufficient stock in cache")
+		}
+	}
+
+	// 依舊未命中，從 DB 查詢
+	inv, err := s.productRepo.GetStock(ctx, productID)
+	if err != nil {
+		// DB 亦無此商品，快取空值 "NULL" 5 分鐘防快取穿透
+		_ = s.redisClient.Set(ctx, stockKey, "NULL", time.Minute*5).Err()
+		return fmt.Errorf("product not found in DB: %w", err)
+	}
+
+	// 依據是否為熱點商品，寫入快取並給予不同 TTL
+	var ttl time.Duration
+	if inv.IsHot {
+		jitter := time.Duration(rand.Intn(7200)) * time.Second
+		ttl = time.Hour*24 + jitter
+	} else {
+		ttl = time.Second * 60
+	}
+
+	if err := s.redisClient.Set(ctx, stockKey, inv.Stock, ttl).Err(); err != nil {
+		return fmt.Errorf("failed to set stock cache: %w", err)
+	}
+	if err := s.redisClient.Set(ctx, reservedKey, inv.ReservedStock, ttl).Err(); err != nil {
+		return fmt.Errorf("failed to set reserved stock cache: %w", err)
+	}
+
+	zap.L().Info("[DCL-Reserve] 從 MySQL 載入庫存至快取成功",
+		zap.String("productId", productID),
+		zap.Int("stock", inv.Stock),
+		zap.Duration("ttl", ttl),
+	)
+
+	// 再次執行 Lua 腳本
+	res, err = orderData.ReserveScript.Run(ctx, s.redisClient, []string{stockKey, reservedKey}, quantity).Result()
+	if err != nil {
+		return fmt.Errorf("failed to retry reserve Lua script after loading: %w", err)
+	}
+
+	status := res.(int64)
+	if status == 1 {
+		return nil
+	}
+	if status == 0 {
+		return errors.New("insufficient stock")
+	}
+
+	return errors.New("unexpected state during cache reserve retry")
+}
+
+// releaseStockInCache 補償機制：釋放 Redis 中已預留的庫存
+func (s *OrderService) releaseStockInCache(ctx context.Context, productID string, quantity int) error {
+	stockKey := "{product:" + productID + "}:stock"
+	reservedKey := "{product:" + productID + "}:reserved"
+
+	res, err := orderData.ReleaseScript.Run(ctx, s.redisClient, []string{stockKey, reservedKey}, quantity).Result()
+	if err != nil {
+		zap.L().Error("failed to execute release Lua script", zap.String("productId", productID), zap.Error(err))
+		return err
+	}
+
+	status := res.(int64)
+	if status == 1 {
+		zap.L().Info("successfully released reserved stock in cache", zap.String("productId", productID), zap.Int("quantity", quantity))
+		return nil
+	}
+
+	// status == 0: 預留庫存不足 (可能有髒資料)；status == -1: 快取不存在。
+	// 因為是補償操作，日誌警告即可，不中斷主流程
+	zap.L().Warn("failed to release reserved stock in cache (insufficient reserved stock or cache expired)",
+		zap.String("productId", productID),
+		zap.Int64("status", status),
+	)
+	return nil
 }

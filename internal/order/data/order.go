@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/vanliou/kafka-cqrs-demo-go/internal/common/db"
 	"github.com/vanliou/kafka-cqrs-demo-go/internal/order/biz"
@@ -88,4 +89,80 @@ func (r *productRepoImpl) DecreaseStockSync(ctx context.Context, productID strin
 	}
 
 	return nil
+}
+
+// ListHotProducts 獲取所有標示為熱點的商品庫存資訊
+func (r *productRepoImpl) ListHotProducts(ctx context.Context) ([]*db.Inventory, error) {
+	var hotProducts []*db.Inventory
+	if err := r.db.WithContext(ctx).Where("is_hot = ?", true).Find(&hotProducts).Error; err != nil {
+		return nil, fmt.Errorf("failed to list hot products: %w", err)
+	}
+	return hotProducts, nil
+}
+
+// ReserveStockSync 同步於 DB 中將可用庫存轉為預留庫存，並寫入預留紀錄 (本地事務)
+func (r *productRepoImpl) ReserveStockSync(ctx context.Context, productID string, quantity int, orderID string) error {
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// 1. 扣減可用庫存，同時增加預留庫存，條件為可用庫存充足 (可用庫存 >= quantity)
+		result := tx.Model(&db.Inventory{}).
+			Where("product_id = ? AND stock >= ?", productID, quantity).
+			Updates(map[string]interface{}{
+				"stock":          gorm.Expr("stock - ?", quantity),
+				"reserved_stock": gorm.Expr("reserved_stock + ?", quantity),
+			})
+
+		if result.Error != nil {
+			return fmt.Errorf("failed to reserve stock in db: %w", result.Error)
+		}
+		if result.RowsAffected == 0 {
+			return errors.New("insufficient stock or product not found in DB")
+		}
+
+		// 2. 寫入庫存預留明細紀錄，狀態為 RESERVED
+		reservation := &db.StockReservation{
+			OrderID:    orderID,
+			ProductID:  productID,
+			Quantity:   quantity,
+			Status:     "RESERVED",
+			UpdateTime: time.Now(),
+		}
+		if err := tx.Create(reservation).Error; err != nil {
+			return fmt.Errorf("failed to create stock reservation: %w", err)
+		}
+
+		return nil
+	})
+}
+
+// ReleaseStockSync 同步於 DB 中釋放預留庫存，退回可用庫存，並更新預留明細狀態為 RELEASED (本地事務)
+func (r *productRepoImpl) ReleaseStockSync(ctx context.Context, productID string, quantity int, orderID string) error {
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// 1. 減少預留庫存，同時退回可用庫存，條件為預留庫存充足 (預留庫存 >= quantity)
+		result := tx.Model(&db.Inventory{}).
+			Where("product_id = ? AND reserved_stock >= ?", productID, quantity).
+			Updates(map[string]interface{}{
+				"stock":          gorm.Expr("stock + ?", quantity),
+				"reserved_stock": gorm.Expr("reserved_stock - ?", quantity),
+			})
+
+		if result.Error != nil {
+			return fmt.Errorf("failed to release stock in db: %w", result.Error)
+		}
+		if result.RowsAffected == 0 {
+			return errors.New("insufficient reserved stock in DB to release")
+		}
+
+		// 2. 更新庫存預留明細紀錄為 RELEASED
+		err := tx.Model(&db.StockReservation{}).
+			Where("order_id = ? AND product_id = ?", orderID, productID).
+			Updates(map[string]interface{}{
+				"status":      "RELEASED",
+				"update_time": time.Now(),
+			}).Error
+		if err != nil {
+			return fmt.Errorf("failed to update stock reservation status: %w", err)
+		}
+
+		return nil
+	})
 }

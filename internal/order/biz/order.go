@@ -17,6 +17,9 @@ type OrderRepo interface {
 type ProductRepo interface {
 	GetStock(ctx context.Context, productID string) (*db.Inventory, error)
 	DecreaseStockSync(ctx context.Context, productID string, quantity int) error
+	ListHotProducts(ctx context.Context) ([]*db.Inventory, error)
+	ReserveStockSync(ctx context.Context, productID string, quantity int, orderID string) error
+	ReleaseStockSync(ctx context.Context, productID string, quantity int, orderID string) error
 }
 
 // CreateOrderRequest 建立訂單的請求結構體
