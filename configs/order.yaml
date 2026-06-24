@@ -26,4 +26,4 @@ kafka:
   groupId: "order-group"
 
 dtm:
-  server: "http://localhost:36789/api/dtmsvr"
+  server: "http://127.0.0.1:36789/api/dtmsvr"

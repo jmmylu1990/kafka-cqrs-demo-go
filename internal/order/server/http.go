@@ -6,7 +6,11 @@ import (
 )
 
 // InitHTTPServer 初始化 Gin HTTP 伺服器並註冊路由 (只做路由註冊與分流)
-func InitHTTPServer(orderCtrl *controller.OrderController, sagaCtrl *controller.SagaController) *gin.Engine {
+func InitHTTPServer(
+	orderCtrl *controller.OrderController,
+	sagaCtrl *controller.SagaController,
+	dlqCtrl *controller.DlqController,
+) *gin.Engine {
 	router := gin.Default()
 
 	// 註冊 API 路由組，全權委派給 Controller 層
@@ -30,6 +34,9 @@ func InitHTTPServer(orderCtrl *controller.OrderController, sagaCtrl *controller.
 
 		api.POST("/saga/payment/debit", sagaCtrl.SagaDebitPayment)
 		api.POST("/saga/payment/refund", sagaCtrl.SagaRefundPayment)
+
+		// 📥 死信佇列 DLQ 重處理 API
+		api.POST("/dlq/reprocess", dlqCtrl.ReprocessDlqMessage)
 	}
 
 	return router

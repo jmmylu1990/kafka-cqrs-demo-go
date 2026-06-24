@@ -91,11 +91,11 @@ func (p *OutboxPublisher) publishPendingEvents(ctx context.Context) {
 			ev.ErrorMessage = err.Error()
 			if ev.RetryCount >= 3 {
 				ev.Status = "FAILED"
-				zap.L().Error("[OutboxPublisher] event failed permanently after 3 retries", 
+				zap.L().Error("[OutboxPublisher] event failed permanently after 3 retries",
 					zap.String("id", ev.ID), zap.Error(err),
 				)
 			} else {
-				zap.L().Warn("[OutboxPublisher] failed to publish event, will retry", 
+				zap.L().Warn("[OutboxPublisher] failed to publish event, will retry",
 					zap.String("id", ev.ID), zap.Int("retryCount", ev.RetryCount), zap.Error(err),
 				)
 			}
@@ -108,7 +108,7 @@ func (p *OutboxPublisher) publishPendingEvents(ctx context.Context) {
 
 		// 將結果更新回資料庫
 		if updateErr := p.outboxRepo.Update(ctx, ev); updateErr != nil {
-			zap.L().Error("[OutboxPublisher] failed to update event status in DB", 
+			zap.L().Error("[OutboxPublisher] failed to update event status in DB",
 				zap.String("id", ev.ID), zap.Error(updateErr),
 			)
 		}

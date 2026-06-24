@@ -3,11 +3,13 @@ package controller
 import (
 	"fmt"
 	"net/http"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/hibiken/asynq"
 	"github.com/vanliou/kafka-cqrs-demo-go/internal/order/biz"
 	"github.com/vanliou/kafka-cqrs-demo-go/internal/order/service"
+	orderTasks "github.com/vanliou/kafka-cqrs-demo-go/internal/order/tasks"
 	"github.com/vanliou/kafka-cqrs-demo-go/internal/payment/tasks"
 )
 
@@ -36,6 +38,25 @@ func (ctrl *OrderController) CreateOrder(c *gin.Context) {
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
+	}
+
+	// 🚀 Enqueue the delay task for payment deadline (15 minutes or 10 seconds for testing)
+	delay := 15 * time.Minute
+	if req.ProductID == "PROD-002" || req.ProductID == "PROD-TIMEOUT" {
+		delay = 10 * time.Second
+		fmt.Printf("[Order] Enqueuing payment deadline task with 10s delay for test product: %s\n", resp.OrderID)
+	}
+
+	task, err := orderTasks.NewPaymentDeadlineTask(resp.OrderID, req.ProductID, req.Quantity)
+	if err != nil {
+		fmt.Printf("[Order] Failed to create payment deadline task: %v\n", err)
+	} else {
+		_, err = ctrl.asynqClient.EnqueueContext(c.Request.Context(), task, asynq.ProcessIn(delay))
+		if err != nil {
+			fmt.Printf("[Order] Failed to enqueue payment deadline task: %v\n", err)
+		} else {
+			fmt.Printf("[Order] Successfully enqueued payment deadline task for order: %s, delay: %v\n", resp.OrderID, delay)
+		}
 	}
 
 	c.JSON(http.StatusOK, resp)

@@ -9,12 +9,14 @@ import (
 	"github.com/vanliou/kafka-cqrs-demo-go/internal/common/db"
 	"github.com/vanliou/kafka-cqrs-demo-go/internal/order/biz"
 	"go.uber.org/zap"
+	"gorm.io/gorm"
 )
 
 type OrderEventConsumer struct {
 	reader      *kafka.Reader
 	orderRepo   biz.OrderRepo
 	productRepo biz.ProductRepo
+	db          *gorm.DB
 }
 
 // NewOrderEventConsumer 建立訂單事件消費者
@@ -22,11 +24,13 @@ func NewOrderEventConsumer(
 	reader *kafka.Reader,
 	orderRepo biz.OrderRepo,
 	productRepo biz.ProductRepo,
+	database *gorm.DB,
 ) *OrderEventConsumer {
 	return &OrderEventConsumer{
 		reader:      reader,
 		orderRepo:   orderRepo,
 		productRepo: productRepo,
+		db:          database,
 	}
 }
 
@@ -56,16 +60,66 @@ func (c *OrderEventConsumer) Start(ctx context.Context) {
 
 			var event biz.OrderCreatedEvent
 			if err := json.Unmarshal(msg.Value, &event); err != nil {
-				zap.L().Error("failed to unmarshal order created event", zap.Error(err))
-				// 在當前 Commit 先 Commit 掉錯誤訊息以防死鎖，後續 Commit 12 會改由 DLQ 收集
+				zap.L().Error("failed to unmarshal order created event, sending to DLQ", zap.Error(err))
+				// 格式解析錯誤直接送 DLQ (不需要重試，因為內容格式錯了重試也沒用)
+				dlqMsg := &db.DlqMessage{
+					ID:             string(msg.Key),
+					MessageContent: string(msg.Value),
+					Topic:          msg.Topic,
+					ErrorMessage:   fmt.Sprintf("JSON unmarshal error: %v", err),
+					Status:         "PENDING",
+					CreateTime:     time.Now(),
+				}
+				if dlqMsg.ID == "" {
+					dlqMsg.ID = fmt.Sprintf("err-%d", time.Now().UnixNano())
+				}
+				if dbErr := c.db.Create(dlqMsg).Error; dbErr != nil {
+					zap.L().Error("failed to write parse-error message to DLQ table", zap.Error(dbErr))
+				}
 				_ = c.reader.CommitMessages(ctx, msg)
 				continue
 			}
 
-			// 執行異步落庫事務：庫存預留與訂單紀錄寫入
-			if err := c.processEvent(ctx, &event); err != nil {
-				zap.L().Error("failed to process order created event asynchronously", zap.String("orderId", event.OrderID), zap.Error(err))
-				// 異步落庫失敗：在此 Commit 先直接 commit，日誌報警。後續將引入可靠的重試與 DLQ 策略
+			// 執行異步落庫事務：庫存預留與訂單紀錄寫入 (具備 3 次重試與指數退避)
+			var processErr error
+			maxRetries := 3
+			for i := 1; i <= maxRetries; i++ {
+				processErr = c.processEvent(ctx, &event)
+				if processErr == nil {
+					break
+				}
+				zap.L().Warn("failed to process order event asynchronously, retrying...",
+					zap.String("orderId", event.OrderID),
+					zap.Int("attempt", i),
+					zap.Error(processErr),
+				)
+				time.Sleep(time.Duration(i) * 300 * time.Millisecond) // 指數退避延遲
+			}
+
+			if processErr != nil {
+				zap.L().Error("failed to process order event after max retries, sending to DLQ",
+					zap.String("orderId", event.OrderID),
+					zap.Error(processErr),
+				)
+				// 寫入死信表 t_dlq_message
+				dlqMsg := &db.DlqMessage{
+					ID:             event.OrderID,
+					MessageContent: string(msg.Value),
+					Topic:          msg.Topic,
+					ErrorMessage:   processErr.Error(),
+					Status:         "PENDING",
+					CreateTime:     time.Now(),
+				}
+				if dlqMsg.ID == "" {
+					dlqMsg.ID = string(msg.Key)
+				}
+				if dlqMsg.ID == "" {
+					dlqMsg.ID = fmt.Sprintf("err-process-%d", time.Now().UnixNano())
+				}
+				if dbErr := c.db.Create(dlqMsg).Error; dbErr != nil {
+					zap.L().Error("failed to write process-error message to DLQ table", zap.Error(dbErr))
+				}
+				// 即使寫入死信失敗，也必須 commit 以免阻塞分區
 				_ = c.reader.CommitMessages(ctx, msg)
 				continue
 			}

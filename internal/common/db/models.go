@@ -22,7 +22,7 @@ func (Order) TableName() string {
 // Inventory 商品庫存實體模型
 type Inventory struct {
 	ProductID     string `gorm:"column:product_id;primaryKey;type:varchar(64)" json:"productId"`
-	Stock         int    `gorm:"column:stock;not null" json:"stock"`                 // 可用庫存
+	Stock         int    `gorm:"column:stock;not null" json:"stock"`                  // 可用庫存
 	ReservedStock int    `gorm:"column:reserved_stock;not null" json:"reservedStock"` // 預留庫存
 	IsHot         bool   `gorm:"column:is_hot;not null;default:false" json:"isHot"`   // 是否為熱點商品 (快取預熱分離用)
 	Version       int64  `gorm:"column:version;not null;default:0" json:"version"`    // 樂觀鎖版本號 (防併發落庫衝突)

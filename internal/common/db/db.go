@@ -32,9 +32,9 @@ func InitDB(cfg *config.MySQLConfiguration) (*gorm.DB, error) {
 	}
 
 	// 最佳化連線池設定
-	sqlDB.SetMaxIdleConns(10)                  // 最大空閒連線數
-	sqlDB.SetMaxOpenConns(100)                 // 最大開啟連線數
-	sqlDB.SetConnMaxLifetime(time.Hour)        // 連線最大存活時間
+	sqlDB.SetMaxIdleConns(10)           // 最大空閒連線數
+	sqlDB.SetMaxOpenConns(100)          // 最大開啟連線數
+	sqlDB.SetConnMaxLifetime(time.Hour) // 連線最大存活時間
 
 	// 確保 DTM 子事務屏障 (Barrier) 資料庫與資料表存在
 	if err := db.Exec("CREATE DATABASE IF NOT EXISTS dtm_barrier").Error; err != nil {

@@ -12,6 +12,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/hibiken/asynq"
 	"github.com/vanliou/kafka-cqrs-demo-go/internal/common/db"
+	orderTasks "github.com/vanliou/kafka-cqrs-demo-go/internal/order/tasks"
 	paymentTasks "github.com/vanliou/kafka-cqrs-demo-go/internal/payment/tasks"
 	"go.uber.org/zap"
 	"gorm.io/gorm"
@@ -68,6 +69,25 @@ func (ctrl *SagaController) CreateOrderSaga(c *gin.Context) {
 		zap.L().Error("[Saga] 提交交易協調失敗", zap.Error(err))
 		c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("failed to submit saga transaction: %v", err)})
 		return
+	}
+
+	// 🚀 Enqueue the delay task for payment deadline (15 minutes or 10 seconds for testing)
+	delay := 15 * time.Minute
+	if req.ProductID == "PROD-002" || req.ProductID == "PROD-TIMEOUT" {
+		delay = 10 * time.Second
+		zap.L().Info("[Saga] 檢測到測試商品，將超時延遲設為 10 秒", zap.String("orderId", req.OrderID))
+	}
+
+	task, err := orderTasks.NewPaymentDeadlineTask(req.OrderID, req.ProductID, req.Quantity)
+	if err != nil {
+		zap.L().Error("[Saga] 建立支付超時任務失敗", zap.Error(err))
+	} else {
+		_, err = ctrl.asynqClient.EnqueueContext(c.Request.Context(), task, asynq.ProcessIn(delay))
+		if err != nil {
+			zap.L().Error("[Saga] 投遞支付超時任務失敗", zap.Error(err))
+		} else {
+			zap.L().Info("[Saga] 成功投遞支付超時任務", zap.String("orderId", req.OrderID), zap.Duration("delay", delay))
+		}
 	}
 
 	c.JSON(http.StatusOK, gin.H{
@@ -340,7 +360,16 @@ func (ctrl *SagaController) SagaDebitPayment(c *gin.Context) {
 			Status:        "SUCCESS",
 			CreateTime:    time.Now(),
 		}
-		return tx.Create(txLog).Error
+		if err := tx.Create(txLog).Error; err != nil {
+			return err
+		}
+
+		// 4. 更新訂單狀態為 PAID
+		if err := tx.Model(&db.Order{}).Where("order_id = ?", req.OrderID).Update("status", "PAID").Error; err != nil {
+			return fmt.Errorf("failed to update order status to PAID: %w", err)
+		}
+
+		return nil
 	})
 
 	if err != nil {

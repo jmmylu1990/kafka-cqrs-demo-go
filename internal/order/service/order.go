@@ -67,7 +67,7 @@ func (s *OrderService) CreateOrder(ctx context.Context, req *biz.CreateOrderRequ
 	eventBytes, err := json.Marshal(event)
 	if err != nil {
 		// 序列化失敗，執行 Redis 補償釋放
-		_ = s.releaseStockInCache(ctx, req.ProductID, req.Quantity)
+		_ = s.ReleaseStockInCache(ctx, req.ProductID, req.Quantity)
 		return nil, fmt.Errorf("failed to marshal order created event: %w", err)
 	}
 
@@ -86,7 +86,7 @@ func (s *OrderService) CreateOrder(ctx context.Context, req *biz.CreateOrderRequ
 
 	if err := s.outboxRepo.Save(ctx, outbox); err != nil {
 		// MySQL 寫入失敗，執行 Redis 補償釋放
-		_ = s.releaseStockInCache(ctx, req.ProductID, req.Quantity)
+		_ = s.ReleaseStockInCache(ctx, req.ProductID, req.Quantity)
 		return nil, fmt.Errorf("failed to save outbox event: %w", err)
 	}
 
@@ -403,8 +403,8 @@ func (s *OrderService) loadAndRetryReserve(ctx context.Context, productID string
 	return errors.New("unexpected state during cache reserve retry")
 }
 
-// releaseStockInCache 補償機制：釋放 Redis 中已預留的庫存
-func (s *OrderService) releaseStockInCache(ctx context.Context, productID string, quantity int) error {
+// ReleaseStockInCache 補償機制：釋放 Redis 中已預留的庫存
+func (s *OrderService) ReleaseStockInCache(ctx context.Context, productID string, quantity int) error {
 	stockKey := "{product:" + productID + "}:stock"
 	reservedKey := "{product:" + productID + "}:reserved"
 
