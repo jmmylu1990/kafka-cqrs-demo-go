@@ -15,6 +15,7 @@ func InitHTTPServer(orderCtrl *controller.OrderController) *gin.Engine {
 		api.POST("/orders", orderCtrl.CreateOrder)
 		api.GET("/orders/:id", orderCtrl.GetOrder)
 		api.GET("/products/:id/stock", orderCtrl.GetProductStock)
+		api.POST("/payment/refund-test", orderCtrl.RefundTest) // 臨時測試 API
 	}
 
 	return router

@@ -7,7 +7,9 @@ import (
 	"log"
 	"time"
 
+	"github.com/hibiken/asynq"
 	"github.com/vanliou/kafka-cqrs-demo-go/internal/common/config"
+	commonAsynq "github.com/vanliou/kafka-cqrs-demo-go/internal/common/asynq"
 	commonDb "github.com/vanliou/kafka-cqrs-demo-go/internal/common/db"
 	commonKafka "github.com/vanliou/kafka-cqrs-demo-go/internal/common/kafka"
 	commonLog "github.com/vanliou/kafka-cqrs-demo-go/internal/common/log"
@@ -17,6 +19,7 @@ import (
 	"github.com/vanliou/kafka-cqrs-demo-go/internal/order/scheduler"
 	"github.com/vanliou/kafka-cqrs-demo-go/internal/order/server"
 	orderService "github.com/vanliou/kafka-cqrs-demo-go/internal/order/service"
+	paymentTasks "github.com/vanliou/kafka-cqrs-demo-go/internal/payment/tasks"
 	"go.uber.org/zap"
 )
 
@@ -69,12 +72,34 @@ func main() {
 	defer kafkaReader.Close()
 	zap.L().Info("kafka reader successfully initialized!")
 
+	// 5.2 初始化 Asynq 分佈式任務佇列
+	asynqOpt := commonAsynq.NewRedisClientOpt(&cfg.Redis)
+	asynqClient := asynq.NewClient(asynqOpt)
+	defer asynqClient.Close()
+	zap.L().Info("asynq client successfully initialized!")
+
+	asynqServer := asynq.NewServer(asynqOpt, asynq.Config{
+		Concurrency: 2, // 兩個並發處理線程
+	})
+	defer asynqServer.Shutdown()
+
+	asynqMux := asynq.NewServeMux()
+	asynqMux.HandleFunc(paymentTasks.TypeRefundPayment, paymentTasks.HandleRefundPaymentTask)
+
+	// 啟動 Asynq 背景消費 Server (Worker)
+	go func() {
+		if err := asynqServer.Run(asynqMux); err != nil {
+			zap.L().Fatal("asynq server worker stopped with error", zap.Error(err))
+		}
+	}()
+	zap.L().Info("asynq server worker successfully started!")
+
 	// 6. 手動相依性注入 (DIP - 依賴反轉原則)
 	orderRepo := orderData.NewOrderRepo(database)
 	productRepo := orderData.NewProductRepo(database)
 	outboxRepo := orderData.NewOutboxRepo(database)
 	orderSvc := orderService.NewOrderService(orderRepo, productRepo, outboxRepo, redisClient, rs)
-	orderCtrl := orderController.NewOrderController(orderSvc)
+	orderCtrl := orderController.NewOrderController(orderSvc, asynqClient)
 
 	// 6.1 啟動時執行熱點商品預熱
 	if err := orderSvc.PrewarmHotProducts(context.Background()); err != nil {
