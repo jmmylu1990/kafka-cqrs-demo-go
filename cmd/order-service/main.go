@@ -100,6 +100,7 @@ func main() {
 	outboxRepo := orderData.NewOutboxRepo(database)
 	orderSvc := orderService.NewOrderService(orderRepo, productRepo, outboxRepo, redisClient, rs)
 	orderCtrl := orderController.NewOrderController(orderSvc, asynqClient)
+	sagaCtrl := orderController.NewSagaController(database, cfg.Dtm.Server, asynqClient)
 
 	// 6.1 啟動時執行熱點商品預熱
 	if err := orderSvc.PrewarmHotProducts(context.Background()); err != nil {
@@ -121,7 +122,7 @@ func main() {
 	go eventConsumer.Start(consumerCtx)
 
 	// 7. 啟動 HTTP 伺服器
-	router := server.InitHTTPServer(orderCtrl)
+	router := server.InitHTTPServer(orderCtrl, sagaCtrl)
 	addr := fmt.Sprintf(":%d", cfg.Server.Port)
 	zap.L().Info("starting http server...", zap.String("address", addr))
 	if err := router.Run(addr); err != nil {

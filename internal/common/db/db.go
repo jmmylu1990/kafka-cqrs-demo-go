@@ -36,5 +36,31 @@ func InitDB(cfg *config.MySQLConfiguration) (*gorm.DB, error) {
 	sqlDB.SetMaxOpenConns(100)                 // 最大開啟連線數
 	sqlDB.SetConnMaxLifetime(time.Hour)        // 連線最大存活時間
 
+	// 確保 DTM 子事務屏障 (Barrier) 資料庫與資料表存在
+	if err := db.Exec("CREATE DATABASE IF NOT EXISTS dtm_barrier").Error; err != nil {
+		return nil, fmt.Errorf("failed to create dtm_barrier database: %w", err)
+	}
+
+	barrierSQL := `
+	CREATE TABLE IF NOT EXISTS dtm_barrier.barrier (
+		id bigint(22) NOT NULL AUTO_INCREMENT,
+		trans_type varchar(45) DEFAULT '',
+		gid varchar(128) DEFAULT '',
+		branch_id varchar(128) DEFAULT '',
+		op varchar(45) DEFAULT '',
+		barrier_id varchar(45) DEFAULT '',
+		reason varchar(45) DEFAULT '' COMMENT 'the branch type who insert this record',
+		create_time datetime DEFAULT CURRENT_TIMESTAMP,
+		update_time datetime DEFAULT CURRENT_TIMESTAMP,
+		PRIMARY KEY (id),
+		UNIQUE KEY uniq_barrier (gid, branch_id, op, barrier_id),
+		KEY idx_create_time (create_time),
+		KEY idx_update_time (update_time)
+	) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;`
+
+	if err := db.Exec(barrierSQL).Error; err != nil {
+		return nil, fmt.Errorf("failed to create dtm_barrier.barrier table: %w", err)
+	}
+
 	return db, nil
 }

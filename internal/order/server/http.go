@@ -6,16 +6,30 @@ import (
 )
 
 // InitHTTPServer 初始化 Gin HTTP 伺服器並註冊路由 (只做路由註冊與分流)
-func InitHTTPServer(orderCtrl *controller.OrderController) *gin.Engine {
+func InitHTTPServer(orderCtrl *controller.OrderController, sagaCtrl *controller.SagaController) *gin.Engine {
 	router := gin.Default()
 
 	// 註冊 API 路由組，全權委派給 Controller 層
 	api := router.Group("/api")
 	{
+		// 傳統訂單 API
 		api.POST("/orders", orderCtrl.CreateOrder)
 		api.GET("/orders/:id", orderCtrl.GetOrder)
 		api.GET("/products/:id/stock", orderCtrl.GetProductStock)
 		api.POST("/payment/refund-test", orderCtrl.RefundTest) // 臨時測試 API
+
+		// 🚀 DTM Saga 分散式交易 API
+		api.POST("/orders/saga", sagaCtrl.CreateOrderSaga) // 發起 Saga 結帳
+
+		// Saga 子事務屏障 (Barrier) 各步驟 API
+		api.POST("/saga/inventory/reserve", sagaCtrl.SagaReserveStock)
+		api.POST("/saga/inventory/cancel-reserve", sagaCtrl.SagaCancelReserveStock)
+
+		api.POST("/saga/order/create", sagaCtrl.SagaCreateOrder)
+		api.POST("/saga/order/cancel-order", sagaCtrl.SagaCancelOrder)
+
+		api.POST("/saga/payment/debit", sagaCtrl.SagaDebitPayment)
+		api.POST("/saga/payment/refund", sagaCtrl.SagaRefundPayment)
 	}
 
 	return router

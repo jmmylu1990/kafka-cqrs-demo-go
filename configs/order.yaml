@@ -24,3 +24,6 @@ kafka:
     - "127.0.0.1:9092"
   topic: "order-events"
   groupId: "order-group"
+
+dtm:
+  server: "http://localhost:36789/api/dtmsvr"

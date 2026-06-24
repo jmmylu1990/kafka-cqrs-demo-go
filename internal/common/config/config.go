@@ -12,6 +12,11 @@ type Configuration struct {
 	Redis  RedisConfiguration  `mapstructure:"redis"`
 	Log    LogConfiguration    `mapstructure:"log"`
 	Kafka  KafkaConfiguration  `mapstructure:"kafka"`
+	Dtm    DtmConfiguration    `mapstructure:"dtm"`
+}
+
+type DtmConfiguration struct {
+	Server string `mapstructure:"server"`
 }
 
 type KafkaConfiguration struct {

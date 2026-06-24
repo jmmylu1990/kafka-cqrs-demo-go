@@ -1,0 +1,432 @@
+package controller
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"net/http"
+	"time"
+
+	"github.com/dtm-labs/client/dtmcli"
+	"github.com/gin-gonic/gin"
+	"github.com/hibiken/asynq"
+	"github.com/vanliou/kafka-cqrs-demo-go/internal/common/db"
+	paymentTasks "github.com/vanliou/kafka-cqrs-demo-go/internal/payment/tasks"
+	"go.uber.org/zap"
+	"gorm.io/gorm"
+)
+
+type SagaController struct {
+	db          *gorm.DB
+	dtmServer   string
+	asynqClient *asynq.Client
+}
+
+// NewSagaController 建立 DTM Saga 分散式交易控制器
+func NewSagaController(database *gorm.DB, dtmServer string, asynqClient *asynq.Client) *SagaController {
+	return &SagaController{
+		db:          database,
+		dtmServer:   dtmServer,
+		asynqClient: asynqClient,
+	}
+}
+
+type SagaOrderRequest struct {
+	OrderID   string `json:"orderId"`
+	ProductID string `json:"productId" binding:"required"`
+	Quantity  int    `json:"quantity" binding:"required,gt=0"`
+	Price     int64  `json:"price" binding:"required,gt=0"`
+	UserID    string `json:"userId" binding:"required"`
+}
+
+// CreateOrderSaga 發起 DTM Saga 分散式結帳交易流程
+func (ctrl *SagaController) CreateOrderSaga(c *gin.Context) {
+	var req SagaOrderRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	// 產生唯一的訂單 ID
+	if req.OrderID == "" {
+		req.OrderID = fmt.Sprintf("saga-order-%d", time.Now().UnixNano())
+	}
+
+	zap.L().Info("[Saga] 收到下單請求，開始編排 DTM Saga 分散式交易", zap.String("orderId", req.OrderID))
+
+	// 設定本機 HTTP 的微服務路由步驟 (使用 host.docker.internal 以允許 DTM 容器內連向宿主機的 order-service)
+	localSvc := "http://host.docker.internal:8081"
+
+	saga := dtmcli.NewSaga(ctrl.dtmServer, req.OrderID).
+		Add(localSvc+"/api/saga/inventory/reserve", localSvc+"/api/saga/inventory/cancel-reserve", req).
+		Add(localSvc+"/api/saga/order/create", localSvc+"/api/saga/order/cancel-order", req).
+		Add(localSvc+"/api/saga/payment/debit", localSvc+"/api/saga/payment/refund", req)
+
+	// 提交 Saga 分散式交易協調
+	if err := saga.Submit(); err != nil {
+		zap.L().Error("[Saga] 提交交易協調失敗", zap.Error(err))
+		c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("failed to submit saga transaction: %v", err)})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"message": "Saga transaction successfully submitted!",
+		"orderId": req.OrderID,
+		"status":  "PROCESSING",
+	})
+}
+
+// SagaReserveStock 庫存預留 Try 步驟
+func (ctrl *SagaController) SagaReserveStock(c *gin.Context) {
+	var req SagaOrderRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	// 解析 DTM 傳遞過來的子事務屏障參數
+	barrier, err := dtmcli.BarrierFromQuery(c.Request.URL.Query())
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	tx := ctrl.db.Begin()
+	defer func() {
+		if r := recover(); r != nil {
+			tx.Rollback()
+		}
+	}()
+
+	// 透過 Barrier 執行業務邏輯，防空補償、懸掛與重複提交
+	err = barrier.Call(tx.Statement.ConnPool.(*sql.Tx), func(dbTx *sql.Tx) error {
+		// 1. 檢查商品在 DB 的可用庫存是否足夠
+		var inv db.Inventory
+		if err := tx.Where("product_id = ?", req.ProductID).First(&inv).Error; err != nil {
+			return fmt.Errorf("product not found in DB: %w", err)
+		}
+		if inv.Stock < req.Quantity {
+			return errors.New("insufficient DB stock")
+		}
+
+		// 2. 扣除 DB 可用庫存，增加 DB 預留庫存
+		res := tx.Model(&db.Inventory{}).
+			Where("product_id = ? AND stock >= ?", req.ProductID, req.Quantity).
+			Updates(map[string]interface{}{
+				"stock":          gorm.Expr("stock - ?", req.Quantity),
+				"reserved_stock": gorm.Expr("reserved_stock + ?", req.Quantity),
+			})
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return errors.New("failed to deduct stock concurrently")
+		}
+
+		// 3. 寫入一筆 StockReservation 明細，狀態為 RESERVED
+		reservation := &db.StockReservation{
+			OrderID:    req.OrderID,
+			ProductID:  req.ProductID,
+			Quantity:   req.Quantity,
+			Status:     "RESERVED",
+			UpdateTime: time.Now(),
+		}
+		return tx.Create(reservation).Error
+	})
+
+	if err != nil {
+		tx.Rollback()
+		zap.L().Warn("[Saga-Inventory] 庫存預留失敗，回傳 FAILURE", zap.String("orderId", req.OrderID), zap.Error(err))
+		// 回傳 StatusConflict (409) 與 dtmcli.ResultFailure 讓 DTM 立即中斷並發起 Saga 補償 (Rollback)
+		c.JSON(http.StatusConflict, gin.H{"dtm_result": dtmcli.ResultFailure})
+		return
+	}
+
+	tx.Commit()
+	zap.L().Info("[Saga-Inventory] 庫存預留成功，回傳 SUCCESS", zap.String("orderId", req.OrderID))
+	c.JSON(http.StatusOK, gin.H{"dtm_result": dtmcli.ResultSuccess})
+}
+
+// SagaCancelReserveStock 庫存預留 Revert 步驟
+func (ctrl *SagaController) SagaCancelReserveStock(c *gin.Context) {
+	var req SagaOrderRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	barrier, err := dtmcli.BarrierFromQuery(c.Request.URL.Query())
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	tx := ctrl.db.Begin()
+	defer func() {
+		if r := recover(); r != nil {
+			tx.Rollback()
+		}
+	}()
+
+	err = barrier.Call(tx.Statement.ConnPool.(*sql.Tx), func(dbTx *sql.Tx) error {
+		// 1. 釋放 DB 預留庫存，退回可用庫存
+		res := tx.Model(&db.Inventory{}).
+			Where("product_id = ? AND reserved_stock >= ?", req.ProductID, req.Quantity).
+			Updates(map[string]interface{}{
+				"stock":          gorm.Expr("stock + ?", req.Quantity),
+				"reserved_stock": gorm.Expr("reserved_stock - ?", req.Quantity),
+			})
+		if res.Error != nil {
+			return res.Error
+		}
+
+		// 2. 更新庫存預留明細狀態為 RELEASED
+		return tx.Model(&db.StockReservation{}).
+			Where("order_id = ? AND product_id = ?", req.OrderID, req.ProductID).
+			Update("status", "RELEASED").Error
+	})
+
+	if err != nil {
+		tx.Rollback()
+		zap.L().Error("[Saga-Inventory] 釋放預留庫存失敗，觸發重試", zap.String("orderId", req.OrderID), zap.Error(err))
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+
+	tx.Commit()
+	zap.L().Info("[Saga-Inventory] 釋放預留庫存成功 (補償完成)", zap.String("orderId", req.OrderID))
+	c.JSON(http.StatusOK, gin.H{"dtm_result": dtmcli.ResultSuccess})
+}
+
+// SagaCreateOrder 訂單建立 Try 步驟
+func (ctrl *SagaController) SagaCreateOrder(c *gin.Context) {
+	var req SagaOrderRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	barrier, err := dtmcli.BarrierFromQuery(c.Request.URL.Query())
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	tx := ctrl.db.Begin()
+	defer func() {
+		if r := recover(); r != nil {
+			tx.Rollback()
+		}
+	}()
+
+	err = barrier.Call(tx.Statement.ConnPool.(*sql.Tx), func(dbTx *sql.Tx) error {
+		order := &db.Order{
+			OrderID:    req.OrderID,
+			ProductID:  req.ProductID,
+			Quantity:   req.Quantity,
+			Price:      req.Price,
+			Status:     "PENDING_PAYMENT",
+			UserID:     req.UserID,
+			CreateTime: time.Now(),
+		}
+		return tx.Create(order).Error
+	})
+
+	if err != nil {
+		tx.Rollback()
+		zap.L().Warn("[Saga-Order] 訂單建立失敗", zap.String("orderId", req.OrderID), zap.Error(err))
+		c.JSON(http.StatusConflict, gin.H{"dtm_result": dtmcli.ResultFailure})
+		return
+	}
+
+	tx.Commit()
+	zap.L().Info("[Saga-Order] 訂單建立成功", zap.String("orderId", req.OrderID))
+	c.JSON(http.StatusOK, gin.H{"dtm_result": dtmcli.ResultSuccess})
+}
+
+// SagaCancelOrder 訂單建立 Revert 步驟
+func (ctrl *SagaController) SagaCancelOrder(c *gin.Context) {
+	var req SagaOrderRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	barrier, err := dtmcli.BarrierFromQuery(c.Request.URL.Query())
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	tx := ctrl.db.Begin()
+	defer func() {
+		if r := recover(); r != nil {
+			tx.Rollback()
+		}
+	}()
+
+	err = barrier.Call(tx.Statement.ConnPool.(*sql.Tx), func(dbTx *sql.Tx) error {
+		return tx.Model(&db.Order{}).
+			Where("order_id = ?", req.OrderID).
+			Updates(map[string]interface{}{
+				"status":        "CANCELLED",
+				"cancel_reason": "Saga checkout aborted or payment failed",
+			}).Error
+	})
+
+	if err != nil {
+		tx.Rollback()
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+
+	tx.Commit()
+	zap.L().Info("[Saga-Order] 訂單取消成功 (補償完成)", zap.String("orderId", req.OrderID))
+	c.JSON(http.StatusOK, gin.H{"dtm_result": dtmcli.ResultSuccess})
+}
+
+// SagaDebitPayment 錢包扣款 Try 步驟
+func (ctrl *SagaController) SagaDebitPayment(c *gin.Context) {
+	var req SagaOrderRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	barrier, err := dtmcli.BarrierFromQuery(c.Request.URL.Query())
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	tx := ctrl.db.Begin()
+	defer func() {
+		if r := recover(); r != nil {
+			tx.Rollback()
+		}
+	}()
+
+	err = barrier.Call(tx.Statement.ConnPool.(*sql.Tx), func(dbTx *sql.Tx) error {
+		amount := int64(req.Quantity) * req.Price
+
+		// 1. 檢查錢包餘額是否充足
+		var wallet db.Wallet
+		if err := tx.Where("user_id = ?", req.UserID).First(&wallet).Error; err != nil {
+			return fmt.Errorf("failed to query wallet: %w", err)
+		}
+		if wallet.Balance < amount {
+			return errors.New("insufficient wallet balance")
+		}
+
+		// 2. 扣減錢包餘額
+		res := tx.Model(&db.Wallet{}).
+			Where("user_id = ? AND balance >= ?", req.UserID, amount).
+			Update("balance", gorm.Expr("balance - ?", amount))
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return errors.New("failed to debit balance concurrently")
+		}
+
+		// 3. 寫入錢包扣款交易流水
+		txLog := &db.WalletTransaction{
+			TransactionID: fmt.Sprintf("tx-%s", req.OrderID),
+			UserID:        req.UserID,
+			OrderID:       req.OrderID,
+			Amount:        amount,
+			Type:          "DEBIT",
+			Status:        "SUCCESS",
+			CreateTime:    time.Now(),
+		}
+		return tx.Create(txLog).Error
+	})
+
+	if err != nil {
+		tx.Rollback()
+		zap.L().Warn("[Saga-Payment] 錢包扣款失敗，回傳 FAILURE 觸發 Saga 回滾", zap.String("orderId", req.OrderID), zap.Error(err))
+		c.JSON(http.StatusConflict, gin.H{"dtm_result": dtmcli.ResultFailure})
+		return
+	}
+
+	tx.Commit()
+	zap.L().Info("[Saga-Payment] 錢包扣款成功，回傳 SUCCESS", zap.String("orderId", req.OrderID))
+	c.JSON(http.StatusOK, gin.H{"dtm_result": dtmcli.ResultSuccess})
+}
+
+// SagaRefundPayment 錢包扣款 Revert 步驟
+func (ctrl *SagaController) SagaRefundPayment(c *gin.Context) {
+	var req SagaOrderRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	barrier, err := dtmcli.BarrierFromQuery(c.Request.URL.Query())
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	tx := ctrl.db.Begin()
+	defer func() {
+		if r := recover(); r != nil {
+			tx.Rollback()
+		}
+	}()
+
+	err = barrier.Call(tx.Statement.ConnPool.(*sql.Tx), func(dbTx *sql.Tx) error {
+		amount := int64(req.Quantity) * req.Price
+
+		// 1. 將金額退回錢包餘額
+		res := tx.Model(&db.Wallet{}).
+			Where("user_id = ?", req.UserID).
+			Update("balance", gorm.Expr("balance + ?", amount))
+		if res.Error != nil {
+			return res.Error
+		}
+
+		// 2. 寫入退款交易流水
+		txLog := &db.WalletTransaction{
+			TransactionID: fmt.Sprintf("ref-%s", req.OrderID),
+			UserID:        req.UserID,
+			OrderID:       req.OrderID,
+			Amount:        amount,
+			Type:          "REFUND",
+			Status:        "SUCCESS",
+			CreateTime:    time.Now(),
+		}
+		if err := tx.Create(txLog).Error; err != nil {
+			return err
+		}
+
+		// 3. 整合 Commit 9：若退款金額為 9999 元，模擬外部 Wallet 退款發生 transient 異常
+		// 這時我們將退款任務轉發到 Asynq 非同步自癒重試佇列，並直接向 DTM 報告 SUCCESS，釋放 DTM 線程阻塞，實現非同步自癒補償
+		if amount == 9999 {
+			task, err := paymentTasks.NewRefundPaymentTask(req.OrderID, req.UserID, amount)
+			if err != nil {
+				return fmt.Errorf("failed to create refund task: %w", err)
+			}
+			// 將任務推入 Asynq 佇列
+			_, err = ctrl.asynqClient.EnqueueContext(context.Background(), task)
+			if err != nil {
+				return fmt.Errorf("failed to enqueue refund task to asynq: %w", err)
+			}
+			zap.L().Warn("[Saga-Payment] 檢測到退款模擬異常金額，已將退款工作交予 Asynq 非同步重試自癒！", zap.String("orderId", req.OrderID))
+		}
+
+		return nil
+	})
+
+	if err != nil {
+		tx.Rollback()
+		zap.L().Error("[Saga-Payment] 退款處理失敗", zap.String("orderId", req.OrderID), zap.Error(err))
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+
+	tx.Commit()
+	zap.L().Info("[Saga-Payment] 退款處理成功 (補償完成)", zap.String("orderId", req.OrderID))
+	c.JSON(http.StatusOK, gin.H{"dtm_result": dtmcli.ResultSuccess})
+}
