@@ -12,6 +12,7 @@ func InitHTTPServer(
 	dlqCtrl *controller.DlqController,
 ) *gin.Engine {
 	router := gin.Default()
+	router.Use(TracingMiddleware("order-service"))
 
 	// 註冊 API 路由組，全權委派給 Controller 層
 	api := router.Group("/api")

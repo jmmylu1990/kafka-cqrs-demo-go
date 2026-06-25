@@ -14,6 +14,7 @@ import (
 	commonKafka "github.com/vanliou/kafka-cqrs-demo-go/internal/common/kafka"
 	commonLog "github.com/vanliou/kafka-cqrs-demo-go/internal/common/log"
 	commonRedis "github.com/vanliou/kafka-cqrs-demo-go/internal/common/redis"
+	commonTelemetry "github.com/vanliou/kafka-cqrs-demo-go/internal/common/telemetry"
 	orderController "github.com/vanliou/kafka-cqrs-demo-go/internal/order/controller"
 	orderData "github.com/vanliou/kafka-cqrs-demo-go/internal/order/data"
 	"github.com/vanliou/kafka-cqrs-demo-go/internal/order/scheduler"
@@ -43,6 +44,19 @@ func main() {
 
 	zap.L().Info("logger successfully initialized", zap.String("service", cfg.Server.Name))
 
+	// 2.1 初始化 OpenTelemetry 全鏈路追蹤
+	_, traceCleanup, err := commonTelemetry.InitTracerProvider(cfg.Server.Name, cfg.Telemetry.JaegerEndpoint)
+	if err != nil {
+		zap.L().Fatal("failed to initialize tracer provider", zap.Error(err))
+	}
+	defer func() {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := traceCleanup(cleanupCtx); err != nil {
+			zap.L().Error("failed to shutdown tracer provider", zap.Error(err))
+		}
+	}()
+
 	// 3. 連線 MySQL GORM
 	database, err := commonDb.InitDB(&cfg.MySQL)
 	if err != nil {
@@ -57,6 +71,22 @@ func main() {
 	}
 	defer redisClient.Close()
 	zap.L().Info("redis client connection successfully established!")
+
+	// 4.1 預載入 Redis Lua 腳本以減少大併發下的網路開銷
+	luaCtx := context.Background()
+	if err := orderData.ReserveScript.Load(luaCtx, redisClient).Err(); err != nil {
+		zap.L().Fatal("failed to preload Redis ReserveScript", zap.Error(err))
+	}
+	if err := orderData.CommitScript.Load(luaCtx, redisClient).Err(); err != nil {
+		zap.L().Fatal("failed to preload Redis CommitScript", zap.Error(err))
+	}
+	if err := orderData.ReleaseScript.Load(luaCtx, redisClient).Err(); err != nil {
+		zap.L().Fatal("failed to preload Redis ReleaseScript", zap.Error(err))
+	}
+	if err := orderData.RefundScript.Load(luaCtx, redisClient).Err(); err != nil {
+		zap.L().Fatal("failed to preload Redis RefundScript", zap.Error(err))
+	}
+	zap.L().Info("all Redis Lua scripts preloaded successfully!")
 
 	// 5. 初始化 Redsync 分散式鎖管理器
 	rs := commonRedis.InitRedsync(redisClient)
@@ -126,6 +156,12 @@ func main() {
 	consumerCtx, cancelConsumer := context.WithCancel(context.Background())
 	defer cancelConsumer()
 	go eventConsumer.Start(consumerCtx)
+
+	// 6.4 啟動背景庫存對帳與快取自癒排程 (每 10 秒對帳一次，以利展示效果)
+	reconciliationJob := scheduler.NewReconciliationJob(productRepo, redisClient, 10*time.Second)
+	reconCtx, cancelRecon := context.WithCancel(context.Background())
+	defer cancelRecon()
+	go reconciliationJob.Start(reconCtx)
 
 	// 7. 啟動 HTTP 伺服器
 	router := server.InitHTTPServer(orderCtrl, sagaCtrl, dlqCtrl)

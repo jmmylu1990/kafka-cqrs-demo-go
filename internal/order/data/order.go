@@ -100,6 +100,15 @@ func (r *productRepoImpl) ListHotProducts(ctx context.Context) ([]*db.Inventory,
 	return hotProducts, nil
 }
 
+// ListAll 獲取所有商品庫存資訊
+func (r *productRepoImpl) ListAll(ctx context.Context) ([]*db.Inventory, error) {
+	var inventories []*db.Inventory
+	if err := r.db.WithContext(ctx).Find(&inventories).Error; err != nil {
+		return nil, fmt.Errorf("failed to list all products: %w", err)
+	}
+	return inventories, nil
+}
+
 // ReserveStockSync 同步於 DB 中將可用庫存轉為預留庫存，並寫入預留紀錄 (本地事務)
 func (r *productRepoImpl) ReserveStockSync(ctx context.Context, productID string, quantity int, orderID string) error {
 	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {

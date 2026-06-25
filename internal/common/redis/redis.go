@@ -12,11 +12,20 @@ import (
 
 // InitRedisClient 初始化 Redis 客戶端連線池
 func InitRedisClient(cfg *config.RedisConfiguration) (*redis.Client, error) {
-	client := redis.NewClient(&redis.Options{
+	opts := &redis.Options{
 		Addr:     fmt.Sprintf("%s:%d", cfg.Host, cfg.Port),
 		Password: cfg.Password,
 		DB:       cfg.DB,
-	})
+	}
+
+	if cfg.PoolSize > 0 {
+		opts.PoolSize = cfg.PoolSize
+	}
+	if cfg.MinIdleConns > 0 {
+		opts.MinIdleConns = cfg.MinIdleConns
+	}
+
+	client := redis.NewClient(opts)
 
 	// 測試連線是否正常
 	if err := client.Ping(context.Background()).Err(); err != nil {

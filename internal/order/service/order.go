@@ -13,6 +13,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 	"github.com/vanliou/kafka-cqrs-demo-go/internal/common/db"
+	"github.com/vanliou/kafka-cqrs-demo-go/internal/common/telemetry"
 	"github.com/vanliou/kafka-cqrs-demo-go/internal/order/biz"
 	orderData "github.com/vanliou/kafka-cqrs-demo-go/internal/order/data"
 	"go.uber.org/zap"
@@ -54,14 +55,21 @@ func (s *OrderService) CreateOrder(ctx context.Context, req *biz.CreateOrderRequ
 		return nil, fmt.Errorf("failed to reserve stock in cache: %w", err)
 	}
 
-	// 2. 將訂單事件封裝成 JSON payload
+	// 寫入活躍商品標記 (TTL 5分鐘) 以防對帳排程與下單落庫非同步鏈路發生併發競態
+	activeKey := "active:product:" + req.ProductID
+	if err := s.redisClient.Set(ctx, activeKey, "1", 5*time.Minute).Err(); err != nil {
+		zap.L().Warn("failed to set active product tag in Redis", zap.String("productId", req.ProductID), zap.Error(err))
+	}
+
+	// 2. 將訂單事件封裝成 JSON payload (含全鏈路追蹤資訊)
 	event := &biz.OrderCreatedEvent{
-		OrderID:   orderID,
-		ProductID: req.ProductID,
-		Quantity:  req.Quantity,
-		Price:     req.Price,
-		UserID:    req.UserID,
-		Timestamp: time.Now(),
+		OrderID:     orderID,
+		ProductID:   req.ProductID,
+		Quantity:    req.Quantity,
+		Price:       req.Price,
+		UserID:      req.UserID,
+		Timestamp:   time.Now(),
+		Traceparent: telemetry.InjectTraceparent(ctx),
 	}
 
 	eventBytes, err := json.Marshal(event)
@@ -72,10 +80,11 @@ func (s *OrderService) CreateOrder(ctx context.Context, req *biz.CreateOrderRequ
 	}
 
 	// 3. 寫入可靠發件箱 t_outbox 表，初始狀態為 PENDING
+	// 使用 productID 作為 MessageKey，優化 Kafka 分區鍵路由，消除 GORM 落庫併發行鎖競爭
 	outbox := &db.Outbox{
 		ID:           orderID,
 		Topic:        "order-events",
-		MessageKey:   orderID,
+		MessageKey:   req.ProductID,
 		Payload:      string(eventBytes),
 		Status:       "PENDING",
 		RetryCount:   0,
@@ -100,7 +109,7 @@ func (s *OrderService) CreateOrder(ctx context.Context, req *biz.CreateOrderRequ
 	}, nil
 }
 
-// GetOrder 查詢訂單詳情 (DCL 快取防擊穿 & 防穿透 + singleflight 單機併發合併)
+// GetOrder 查詢訂單詳情 (DCL 快取防擊穿 & 防穿透 + singleflight 單機併發合併 DoChan 帶超時安全閥)
 func (s *OrderService) GetOrder(ctx context.Context, orderID string) (*db.Order, error) {
 	cacheKey := "order:" + orderID
 
@@ -118,8 +127,8 @@ func (s *OrderService) GetOrder(ctx context.Context, orderID string) (*db.Order,
 		}
 	}
 
-	// 2. 快取未命中，使用 singleflight 合併本機伺服器的相同 orderID 併發請求
-	v, err, shared := s.sfGroup.Do(orderID, func() (interface{}, error) {
+	// 2. 快取未命中，使用 singleflight 合併本機伺服器的相同 orderID 併發請求 (DoChan 帶超時安全閥)
+	ch := s.sfGroup.DoChan(orderID, func() (interface{}, error) {
 		// 以下區塊在本機對相同 orderID 的並發請求中，只會有一個協程（Goroutine）進入執行
 
 		// 2.1 獲取分散式鎖進行防擊穿 (DCL)
@@ -163,19 +172,28 @@ func (s *OrderService) GetOrder(ctx context.Context, orderID string) (*db.Order,
 		return order, nil
 	})
 
-	if err != nil {
-		return nil, err
+	var result singleflight.Result
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-time.After(2 * time.Second):
+		return nil, errors.New("timeout waiting for singleflight order result")
+	case result = <-ch:
+	}
+
+	if result.Err != nil {
+		return nil, result.Err
 	}
 
 	// 輸出日誌記錄併發共享成果，便於觀察 singleflight 效益
-	if shared {
+	if result.Shared {
 		zap.L().Info("[Singleflight] 成功共享了其他協程的查詢結果 (無查資料庫與加鎖開銷)", zap.String("orderId", orderID))
 	}
 
-	return v.(*db.Order), nil
+	return result.Val.(*db.Order), nil
 }
 
-// GetProductStock 查詢商品目前可用庫存與預留庫存 (DCL 快取防擊穿 & 防穿透 + singleflight 單機併發合併)
+// GetProductStock 查詢商品目前可用庫存與預留庫存 (DCL 快取防擊穿 & 防穿透 + singleflight 單機併發合併 DoChan 帶超時安全閥)
 func (s *OrderService) GetProductStock(ctx context.Context, productID string) (*biz.ProductStockResponse, error) {
 	stockKey := "{product:" + productID + "}:stock"
 	reservedKey := "{product:" + productID + "}:reserved"
@@ -200,8 +218,8 @@ func (s *OrderService) GetProductStock(ctx context.Context, productID string) (*
 		}
 	}
 
-	// 2. 快取未置入，使用 singleflight 合併本機伺服器的相同 productID 併發請求
-	v, err, shared := s.sfGroup.Do(productID, func() (interface{}, error) {
+	// 2. 快取未置入，使用 singleflight 合併本機伺服器的相同 productID 併發請求 (DoChan 帶超時安全閥)
+	ch := s.sfGroup.DoChan(productID, func() (interface{}, error) {
 		// 以下區塊在本機對相同 productID 的並發請求中，只會有一個協程（Goroutine）進入執行
 
 		// 2.1 獲取鎖進行防擊穿 (DCL)
@@ -247,7 +265,7 @@ func (s *OrderService) GetProductStock(ctx context.Context, productID string) (*
 			jitter := time.Duration(rand.Intn(7200)) * time.Second
 			ttl = time.Hour*24 + jitter
 		} else {
-			// 冷商品給予 60 秒短效 TTL
+			// 冷商品給予 60 秒 short-lived TTL
 			ttl = time.Second * 60
 		}
 
@@ -263,16 +281,25 @@ func (s *OrderService) GetProductStock(ctx context.Context, productID string) (*
 		}, nil
 	})
 
-	if err != nil {
-		return nil, err
+	var result singleflight.Result
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-time.After(2 * time.Second):
+		return nil, errors.New("timeout waiting for singleflight product stock result")
+	case result = <-ch:
+	}
+
+	if result.Err != nil {
+		return nil, result.Err
 	}
 
 	// 輸出日誌記錄併發共享成果，便於觀察 singleflight 效益
-	if shared {
+	if result.Shared {
 		zap.L().Info("[Singleflight] 商品庫存查詢成功共享了其他協程的結果 (無查資料庫與加鎖開銷)", zap.String("productId", productID))
 	}
 
-	return v.(*biz.ProductStockResponse), nil
+	return result.Val.(*biz.ProductStockResponse), nil
 }
 
 // PrewarmHotProducts 預熱熱點商品庫存快取 (1天 TTL)

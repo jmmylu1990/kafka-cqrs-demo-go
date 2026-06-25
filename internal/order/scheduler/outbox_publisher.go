@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"context"
+	"encoding/json"
 	"time"
 
 	"github.com/go-redsync/redsync/v4"
@@ -77,9 +78,21 @@ func (p *OutboxPublisher) publishPendingEvents(ctx context.Context) {
 
 	// 3. 逐條發送至 Kafka 並更新狀態
 	for _, ev := range events {
+		var headers []kafka.Header
+		var eventMap map[string]interface{}
+		if err := json.Unmarshal([]byte(ev.Payload), &eventMap); err == nil {
+			if tp, ok := eventMap["traceparent"].(string); ok && tp != "" {
+				headers = append(headers, kafka.Header{
+					Key:   "traceparent",
+					Value: []byte(tp),
+				})
+			}
+		}
+
 		msg := kafka.Message{
-			Key:   []byte(ev.MessageKey),
-			Value: []byte(ev.Payload),
+			Key:     []byte(ev.MessageKey),
+			Value:   []byte(ev.Payload),
+			Headers: headers,
 		}
 
 		// 發送訊息

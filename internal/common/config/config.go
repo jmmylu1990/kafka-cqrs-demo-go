@@ -7,12 +7,17 @@ import (
 )
 
 type Configuration struct {
-	Server ServerConfiguration `mapstructure:"server"`
-	MySQL  MySQLConfiguration  `mapstructure:"mysql"`
-	Redis  RedisConfiguration  `mapstructure:"redis"`
-	Log    LogConfiguration    `mapstructure:"log"`
-	Kafka  KafkaConfiguration  `mapstructure:"kafka"`
-	Dtm    DtmConfiguration    `mapstructure:"dtm"`
+	Server    ServerConfiguration    `mapstructure:"server"`
+	MySQL     MySQLConfiguration     `mapstructure:"mysql"`
+	Redis     RedisConfiguration     `mapstructure:"redis"`
+	Log       LogConfiguration       `mapstructure:"log"`
+	Kafka     KafkaConfiguration     `mapstructure:"kafka"`
+	Dtm       DtmConfiguration       `mapstructure:"dtm"`
+	Telemetry TelemetryConfiguration `mapstructure:"telemetry"`
+}
+
+type TelemetryConfiguration struct {
+	JaegerEndpoint string `mapstructure:"jaegerEndpoint"`
 }
 
 type DtmConfiguration struct {
@@ -31,18 +36,23 @@ type ServerConfiguration struct {
 }
 
 type MySQLConfiguration struct {
-	Host     string `mapstructure:"host"`
-	Port     int    `mapstructure:"port"`
-	User     string `mapstructure:"user"`
-	Password string `mapstructure:"password"`
-	DBName   string `mapstructure:"dbname"`
+	Host            string `mapstructure:"host"`
+	Port            int    `mapstructure:"port"`
+	User            string `mapstructure:"user"`
+	Password        string `mapstructure:"password"`
+	DBName          string `mapstructure:"dbname"`
+	MaxOpenConns    int    `mapstructure:"maxOpenConns"`
+	MaxIdleConns    int    `mapstructure:"maxIdleConns"`
+	ConnMaxLifetime string `mapstructure:"connMaxLifetime"`
 }
 
 type RedisConfiguration struct {
-	Host     string `mapstructure:"host"`
-	Port     int    `mapstructure:"port"`
-	Password string `mapstructure:"password"`
-	DB       int    `mapstructure:"db"`
+	Host         string `mapstructure:"host"`
+	Port         int    `mapstructure:"port"`
+	Password     string `mapstructure:"password"`
+	DB           int    `mapstructure:"db"`
+	PoolSize     int    `mapstructure:"poolSize"`
+	MinIdleConns int    `mapstructure:"minIdleConns"`
 }
 
 type LogConfiguration struct {

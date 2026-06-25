@@ -8,8 +8,11 @@ import (
 
 	"github.com/segmentio/kafka-go"
 	"github.com/vanliou/kafka-cqrs-demo-go/internal/common/db"
+	"github.com/vanliou/kafka-cqrs-demo-go/internal/common/telemetry"
 	"github.com/vanliou/kafka-cqrs-demo-go/internal/order/biz"
 	"github.com/vanliou/kafka-cqrs-demo-go/internal/order/controller"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/trace"
 	"go.uber.org/zap"
 	"gorm.io/gorm"
 )
@@ -58,80 +61,105 @@ func (c *OrderEventConsumer) Start(ctx context.Context) {
 				continue
 			}
 
-			zap.L().Info("received order event from Kafka", zap.String("key", string(msg.Key)), zap.Int("partition", msg.Partition))
+			// 以匿名函式處理每條訊息，確保 defer span.End() 能在每次迴圈結束時正確釋放
+			func(msg kafka.Message) {
+				var traceparent string
+				for _, h := range msg.Headers {
+					if h.Key == "traceparent" {
+						traceparent = string(h.Value)
+						break
+					}
+				}
 
-			var event biz.OrderCreatedEvent
-			if err := json.Unmarshal(msg.Value, &event); err != nil {
-				zap.L().Error("failed to unmarshal order created event, sending to DLQ", zap.Error(err))
-				// 格式解析錯誤直接送 DLQ (不需要重試，因為內容格式錯了重試也沒用)
-				dlqMsg := &db.DlqMessage{
-					ID:             string(msg.Key),
-					MessageContent: string(msg.Value),
-					Topic:          msg.Topic,
-					ErrorMessage:   fmt.Sprintf("JSON unmarshal error: %v", err),
-					Status:         "PENDING",
-					CreateTime:     time.Now(),
+				var event biz.OrderCreatedEvent
+				if err := json.Unmarshal(msg.Value, &event); err != nil {
+					zap.L().Error("failed to unmarshal order created event, sending to DLQ", zap.Error(err))
+					// 格式解析錯誤直接送 DLQ (不需要重試，因為內容格式錯了重試也沒用)
+					dlqMsg := &db.DlqMessage{
+						ID:             string(msg.Key),
+						MessageContent: string(msg.Value),
+						Topic:          msg.Topic,
+						ErrorMessage:   fmt.Sprintf("JSON unmarshal error: %v", err),
+						Status:         "PENDING",
+						CreateTime:     time.Now(),
+					}
+					if dlqMsg.ID == "" {
+						dlqMsg.ID = fmt.Sprintf("err-%d", time.Now().UnixNano())
+					}
+					if dbErr := c.db.Create(dlqMsg).Error; dbErr != nil {
+						zap.L().Error("failed to write parse-error message to DLQ table", zap.Error(dbErr))
+					}
+					_ = c.reader.CommitMessages(ctx, msg)
+					return
 				}
-				if dlqMsg.ID == "" {
-					dlqMsg.ID = fmt.Sprintf("err-%d", time.Now().UnixNano())
-				}
-				if dbErr := c.db.Create(dlqMsg).Error; dbErr != nil {
-					zap.L().Error("failed to write parse-error message to DLQ table", zap.Error(dbErr))
-				}
-				_ = c.reader.CommitMessages(ctx, msg)
-				continue
-			}
 
-			// 執行異步落庫事務：庫存預留與訂單紀錄寫入 (具備 3 次重試與指數退避)
-			var processErr error
-			maxRetries := 3
-			for i := 1; i <= maxRetries; i++ {
-				processErr = c.processEvent(ctx, &event)
-				if processErr == nil {
-					break
+				if traceparent == "" {
+					traceparent = event.Traceparent
 				}
-				zap.L().Warn("failed to process order event asynchronously, retrying...",
+
+				// 提取並延續分散式追蹤上下文
+				spanCtx := telemetry.ExtractTraceparent(ctx, traceparent)
+				tracer := otel.GetTracerProvider().Tracer("order-service")
+				spanCtx, span := tracer.Start(spanCtx, "kafka.consume.order-events", trace.WithSpanKind(trace.SpanKindConsumer))
+				defer span.End()
+
+				zap.L().Info("received order event from Kafka",
+					zap.String("key", string(msg.Key)),
+					zap.Int("partition", msg.Partition),
 					zap.String("orderId", event.OrderID),
-					zap.Int("attempt", i),
-					zap.Error(processErr),
 				)
-				time.Sleep(time.Duration(i) * 300 * time.Millisecond) // 指數退避延遲
-			}
 
-			if processErr != nil {
-				zap.L().Error("failed to process order event after max retries, sending to DLQ",
-					zap.String("orderId", event.OrderID),
-					zap.Error(processErr),
-				)
-				// 寫入死信表 t_dlq_message
-				dlqMsg := &db.DlqMessage{
-					ID:             event.OrderID,
-					MessageContent: string(msg.Value),
-					Topic:          msg.Topic,
-					ErrorMessage:   processErr.Error(),
-					Status:         "PENDING",
-					CreateTime:     time.Now(),
+				// 執行異步落庫事務：庫存預留與訂單紀錄寫入 (具備 3 次重試與指數退避)
+				var processErr error
+				maxRetries := 3
+				for i := 1; i <= maxRetries; i++ {
+					processErr = c.processEvent(spanCtx, &event)
+					if processErr == nil {
+						break
+					}
+					zap.L().Warn("failed to process order event asynchronously, retrying...",
+						zap.String("orderId", event.OrderID),
+						zap.Int("attempt", i),
+						zap.Error(processErr),
+					)
+					time.Sleep(time.Duration(i) * 300 * time.Millisecond) // 指數退避延遲
 				}
-				if dlqMsg.ID == "" {
-					dlqMsg.ID = string(msg.Key)
-				}
-				if dlqMsg.ID == "" {
-					dlqMsg.ID = fmt.Sprintf("err-process-%d", time.Now().UnixNano())
-				}
-				if dbErr := c.db.Create(dlqMsg).Error; dbErr != nil {
-					zap.L().Error("failed to write process-error message to DLQ table", zap.Error(dbErr))
-				}
-				// 即使寫入死信失敗，也必須 commit 以免阻塞分區
-				_ = c.reader.CommitMessages(ctx, msg)
-				continue
-			}
 
-			// 成功處理後，手動 Commit message offset (At-Least-Once 保證)
-			if err := c.reader.CommitMessages(ctx, msg); err != nil {
-				zap.L().Error("failed to commit message offset to Kafka", zap.Error(err))
-			} else {
-				zap.L().Info("successfully processed and committed order event", zap.String("orderId", event.OrderID))
-			}
+				if processErr != nil {
+					zap.L().Error("failed to process order event after max retries, sending to DLQ",
+						zap.String("orderId", event.OrderID),
+						zap.Error(processErr),
+					)
+					// 寫入死信表 t_dlq_message
+					dlqMsg := &db.DlqMessage{
+						ID:             event.OrderID,
+						MessageContent: string(msg.Value),
+						Topic:          msg.Topic,
+						ErrorMessage:   processErr.Error(),
+						Status:         "PENDING",
+						CreateTime:     time.Now(),
+					}
+					if dlqMsg.ID == "" {
+						dlqMsg.ID = string(msg.Key)
+					}
+					if dlqMsg.ID == "" {
+						dlqMsg.ID = fmt.Sprintf("err-process-%d", time.Now().UnixNano())
+					}
+					if dbErr := c.db.Create(dlqMsg).Error; dbErr != nil {
+						zap.L().Error("failed to write process-error message to DLQ table", zap.Error(dbErr))
+					}
+					// 即使寫入死信失敗，也必須 commit 以免阻塞分區
+					_ = c.reader.CommitMessages(ctx, msg)
+					return
+				}
+
+				// 成功處理後，手動 Commit message offset (At-Least-Once 保證)
+				if err := c.reader.CommitMessages(ctx, msg); err != nil {
+					zap.L().Error("failed to commit message offset to Kafka", zap.Error(err))
+				} else {
+					zap.L().Info("successfully processed and committed order event", zap.String("orderId", event.OrderID))
+				}
+			}(msg)
 		}
 	}
 }
