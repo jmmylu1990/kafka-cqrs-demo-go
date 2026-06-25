@@ -3,11 +3,13 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"time"
 
 	"github.com/segmentio/kafka-go"
 	"github.com/vanliou/kafka-cqrs-demo-go/internal/common/db"
 	"github.com/vanliou/kafka-cqrs-demo-go/internal/order/biz"
+	"github.com/vanliou/kafka-cqrs-demo-go/internal/order/controller"
 	"go.uber.org/zap"
 	"gorm.io/gorm"
 )
@@ -139,6 +141,11 @@ func (c *OrderEventConsumer) Close() error {
 }
 
 func (c *OrderEventConsumer) processEvent(ctx context.Context, event *biz.OrderCreatedEvent) error {
+	// 🚀 模擬 DLQ 失敗 (當開啟 MockDLQFail 且商品為 PROD-DLQ-TEST 時)
+	if controller.MockDLQFail && event.ProductID == "PROD-DLQ-TEST" {
+		return fmt.Errorf("mock database deadlock error (DLQ test)")
+	}
+
 	// 1. 在 MySQL 中執行可用庫存與預留庫存的原子更新
 	if err := c.productRepo.ReserveStockSync(ctx, event.ProductID, event.Quantity, event.OrderID); err != nil {
 		return err

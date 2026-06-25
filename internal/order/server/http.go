@@ -37,6 +37,7 @@ func InitHTTPServer(
 
 		// 📥 死信佇列 DLQ 重處理 API
 		api.POST("/dlq/reprocess", dlqCtrl.ReprocessDlqMessage)
+		api.POST("/test/toggle-dlq", dlqCtrl.ToggleMockDlqFail)
 	}
 
 	return router

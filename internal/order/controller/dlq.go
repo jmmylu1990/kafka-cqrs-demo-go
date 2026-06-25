@@ -1,8 +1,6 @@
 package controller
 
 import (
-	"context"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"time"
@@ -19,6 +17,9 @@ type DlqController struct {
 	kafkaWriter *kafka.Writer
 }
 
+// MockDLQFail 模擬 DLQ 失敗的開關 (全域變數，供 consumer.go 讀取)
+var MockDLQFail = false
+
 // NewDlqController 建立死信佇列控制器
 func NewDlqController(database *gorm.DB, kafkaWriter *kafka.Writer) *DlqController {
 	return &DlqController{
@@ -29,6 +30,23 @@ func NewDlqController(database *gorm.DB, kafkaWriter *kafka.Writer) *DlqControll
 
 type ReprocessRequest struct {
 	ID string `json:"id" binding:"required"`
+}
+
+// ToggleMockDlqFail 切換模擬 DLQ 失敗狀態
+func (ctrl *DlqController) ToggleMockDlqFail(c *gin.Context) {
+	var req struct {
+		Fail bool `json:"fail"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	MockDLQFail = req.Fail
+	zap.L().Info("[DLQ] 模擬 DLQ 失敗狀態已更新", zap.Bool("fail", MockDLQFail))
+	c.JSON(http.StatusOK, gin.H{
+		"message": fmt.Sprintf("MockDLQFail toggled to %v", req.Fail),
+	})
 }
 
 // ReprocessDlqMessage 一鍵重處理死信訊息
