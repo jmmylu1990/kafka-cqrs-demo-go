@@ -68,7 +68,7 @@ services:
     networks:
       - go-network
 
-  # 🚀 Go 分散式交易管理器 (DTM Server)
+  # Go 分散式交易管理器 (DTM Server)
   dtm:
     image: yedf/dtm:latest
     container_name: go-dtm
@@ -84,7 +84,7 @@ services:
     networks:
       - go-network
 
-  # 🔍 全鏈路追蹤 (Jaeger)
+  # 全鏈路追蹤 (Jaeger)
   jaeger:
     image: jaegertracing/all-in-one:latest
     container_name: go-jaeger

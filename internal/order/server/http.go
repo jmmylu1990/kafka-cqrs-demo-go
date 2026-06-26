@@ -23,7 +23,7 @@ func InitHTTPServer(
 		api.GET("/products/:id/stock", orderCtrl.GetProductStock)
 		api.POST("/payment/refund-test", orderCtrl.RefundTest) // 臨時測試 API
 
-		// 🚀 DTM Saga 分散式交易 API
+		// DTM Saga 分散式交易 API
 		api.POST("/orders/saga", sagaCtrl.CreateOrderSaga) // 發起 Saga 結帳
 
 		// Saga 子事務屏障 (Barrier) 各步驟 API
@@ -36,7 +36,7 @@ func InitHTTPServer(
 		api.POST("/saga/payment/debit", sagaCtrl.SagaDebitPayment)
 		api.POST("/saga/payment/refund", sagaCtrl.SagaRefundPayment)
 
-		// 📥 死信佇列 DLQ 重處理 API
+		// 死信佇列 DLQ 重處理 API
 		api.POST("/dlq/reprocess", dlqCtrl.ReprocessDlqMessage)
 		api.POST("/test/toggle-dlq", dlqCtrl.ToggleMockDlqFail)
 	}

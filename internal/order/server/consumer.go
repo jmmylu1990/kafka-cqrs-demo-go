@@ -169,7 +169,7 @@ func (c *OrderEventConsumer) Close() error {
 }
 
 func (c *OrderEventConsumer) processEvent(ctx context.Context, event *biz.OrderCreatedEvent) error {
-	// 🚀 模擬 DLQ 失敗 (當開啟 MockDLQFail 且商品為 PROD-DLQ-TEST 時)
+	// 模擬 DLQ 失敗 (當開啟 MockDLQFail 且商品為 PROD-DLQ-TEST 時)
 	if controller.MockDLQFail && event.ProductID == "PROD-DLQ-TEST" {
 		return fmt.Errorf("mock database deadlock error (DLQ test)")
 	}

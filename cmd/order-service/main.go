@@ -115,7 +115,7 @@ func main() {
 	outboxRepo := orderData.NewOutboxRepo(database)
 	orderSvc := orderService.NewOrderService(orderRepo, productRepo, outboxRepo, redisClient, rs)
 	orderCtrl := orderController.NewOrderController(orderSvc, asynqClient)
-	sagaCtrl := orderController.NewSagaController(database, cfg.Dtm.Server, asynqClient)
+	sagaCtrl := orderController.NewSagaController(database, cfg.Dtm.Server, asynqClient, redisClient)
 	dlqCtrl := orderController.NewDlqController(database, kafkaWriter)
 
 	// 6.0.1 初始化 Asynq Server (Worker) 與註冊任務處理器

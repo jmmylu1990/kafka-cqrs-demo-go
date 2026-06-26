@@ -11,6 +11,7 @@ import (
 	"github.com/dtm-labs/client/dtmcli"
 	"github.com/gin-gonic/gin"
 	"github.com/hibiken/asynq"
+	"github.com/redis/go-redis/v9"
 	"github.com/vanliou/kafka-cqrs-demo-go/internal/common/db"
 	orderTasks "github.com/vanliou/kafka-cqrs-demo-go/internal/order/tasks"
 	paymentTasks "github.com/vanliou/kafka-cqrs-demo-go/internal/payment/tasks"
@@ -22,14 +23,16 @@ type SagaController struct {
 	db          *gorm.DB
 	dtmServer   string
 	asynqClient *asynq.Client
+	redisClient *redis.Client
 }
 
 // NewSagaController 建立 DTM Saga 分散式交易控制器
-func NewSagaController(database *gorm.DB, dtmServer string, asynqClient *asynq.Client) *SagaController {
+func NewSagaController(database *gorm.DB, dtmServer string, asynqClient *asynq.Client, redisClient *redis.Client) *SagaController {
 	return &SagaController{
 		db:          database,
 		dtmServer:   dtmServer,
 		asynqClient: asynqClient,
+		redisClient: redisClient,
 	}
 }
 
@@ -71,7 +74,7 @@ func (ctrl *SagaController) CreateOrderSaga(c *gin.Context) {
 		return
 	}
 
-	// 🚀 Enqueue the delay task for payment deadline (15 minutes or 10 seconds for testing)
+	// 投遞延遲任務以處理支付超時 (正式為 15 分鐘，測試商品為 10 秒)
 	delay := 15 * time.Minute
 	if req.ProductID == "PROD-002" || req.ProductID == "PROD-TIMEOUT" {
 		delay = 10 * time.Second
@@ -381,6 +384,22 @@ func (ctrl *SagaController) SagaDebitPayment(c *gin.Context) {
 
 	tx.Commit()
 	zap.L().Info("[Saga-Payment] 錢包扣款成功，回傳 SUCCESS", zap.String("orderId", req.OrderID))
+
+	// 交易成功後，非同步清理 Redis 庫存與預留快取，保證讀端一致性
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		stockKey := "{product:" + req.ProductID + "}:stock"
+		reservedKey := "{product:" + req.ProductID + "}:reserved"
+
+		// 刪除 Redis 中的舊快取，下次查詢時就會穿透到 DB 拿到最新值
+		if err := ctrl.redisClient.Del(ctx, stockKey, reservedKey).Err(); err != nil {
+			zap.L().Error("[Saga-Payment] 交易成功後清除 Redis 快取失敗", zap.String("productId", req.ProductID), zap.Error(err))
+		} else {
+			zap.L().Info("[Saga-Payment] 交易成功，已成功清除 Redis 快取", zap.String("productId", req.ProductID))
+		}
+	}()
+
 	c.JSON(http.StatusOK, gin.H{"dtm_result": dtmcli.ResultSuccess})
 }
 

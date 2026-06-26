@@ -40,7 +40,7 @@ func (ctrl *OrderController) CreateOrder(c *gin.Context) {
 		return
 	}
 
-	// 🚀 Enqueue the delay task for payment deadline (15 minutes or 10 seconds for testing)
+	// 投遞延遲任務以處理支付超時 (正式為 15 分鐘，測試商品為 10 秒)
 	delay := 15 * time.Minute
 	if req.ProductID == "PROD-002" || req.ProductID == "PROD-TIMEOUT" {
 		delay = 10 * time.Second
