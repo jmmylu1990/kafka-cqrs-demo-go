@@ -5,14 +5,18 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math/rand"
 	"net/http"
 	"time"
 
 	"github.com/dtm-labs/client/dtmcli"
 	"github.com/gin-gonic/gin"
+	"github.com/go-redsync/redsync/v4"
 	"github.com/hibiken/asynq"
 	"github.com/redis/go-redis/v9"
 	"github.com/vanliou/kafka-cqrs-demo-go/internal/common/db"
+	"github.com/vanliou/kafka-cqrs-demo-go/internal/order/biz"
+	orderData "github.com/vanliou/kafka-cqrs-demo-go/internal/order/data"
 	orderTasks "github.com/vanliou/kafka-cqrs-demo-go/internal/order/tasks"
 	paymentTasks "github.com/vanliou/kafka-cqrs-demo-go/internal/payment/tasks"
 	"go.uber.org/zap"
@@ -24,15 +28,26 @@ type SagaController struct {
 	dtmServer   string
 	asynqClient *asynq.Client
 	redisClient *redis.Client
+	rs          *redsync.Redsync
+	productRepo biz.ProductRepo
 }
 
 // NewSagaController 建立 DTM Saga 分散式交易控制器
-func NewSagaController(database *gorm.DB, dtmServer string, asynqClient *asynq.Client, redisClient *redis.Client) *SagaController {
+func NewSagaController(
+	database *gorm.DB,
+	dtmServer string,
+	asynqClient *asynq.Client,
+	redisClient *redis.Client,
+	rs *redsync.Redsync,
+	productRepo biz.ProductRepo,
+) *SagaController {
 	return &SagaController{
 		db:          database,
 		dtmServer:   dtmServer,
 		asynqClient: asynqClient,
 		redisClient: redisClient,
+		rs:          rs,
+		productRepo: productRepo,
 	}
 }
 
@@ -59,6 +74,13 @@ func (ctrl *SagaController) CreateOrderSaga(c *gin.Context) {
 
 	zap.L().Info("[Saga] 收到下單請求，開始編排 DTM Saga 分散式交易", zap.String("orderId", req.OrderID))
 
+	// 高併發優化：在提交 DTM Saga 交易之前，先在 Redis 中進行快取原子預扣庫存
+	if err := ctrl.reserveStockWithCache(c.Request.Context(), req.ProductID, req.Quantity); err != nil {
+		zap.L().Warn("[Saga] Redis 快取預留庫存失敗，直接攔截下單請求", zap.String("orderId", req.OrderID), zap.Error(err))
+		c.JSON(http.StatusConflict, gin.H{"error": fmt.Sprintf("failed to reserve stock in cache: %v", err)})
+		return
+	}
+
 	// 設定本機 HTTP 的微服務路由步驟 (使用 host.docker.internal 以允許 DTM 容器內連向宿主機的 order-service)
 	localSvc := "http://host.docker.internal:8081"
 
@@ -69,7 +91,9 @@ func (ctrl *SagaController) CreateOrderSaga(c *gin.Context) {
 
 	// 提交 Saga 分散式交易協調
 	if err := saga.Submit(); err != nil {
-		zap.L().Error("[Saga] 提交交易協調失敗", zap.Error(err))
+		zap.L().Error("[Saga] 提交交易協調失敗，執行 Redis 補償釋放", zap.Error(err))
+		// 補償釋放 Redis 庫存
+		_ = ctrl.releaseStockInCache(c.Request.Context(), req.ProductID, req.Quantity)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("failed to submit saga transaction: %v", err)})
 		return
 	}
@@ -219,6 +243,14 @@ func (ctrl *SagaController) SagaCancelReserveStock(c *gin.Context) {
 
 	tx.Commit()
 	zap.L().Info("[Saga-Inventory] 釋放預留庫存成功 (補償完成)", zap.String("orderId", req.OrderID))
+
+	// 交易回滾補償：非同步加回 Redis 快取可用庫存
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = ctrl.releaseStockInCache(ctx, req.ProductID, req.Quantity)
+	}()
+
 	c.JSON(http.StatusOK, gin.H{"dtm_result": dtmcli.ResultSuccess})
 }
 
@@ -477,4 +509,121 @@ func (ctrl *SagaController) SagaRefundPayment(c *gin.Context) {
 	tx.Commit()
 	zap.L().Info("[Saga-Payment] 退款處理成功 (補償完成)", zap.String("orderId", req.OrderID))
 	c.JSON(http.StatusOK, gin.H{"dtm_result": dtmcli.ResultSuccess})
+}
+
+// reserveStockWithCache 於 Redis 快取中原子預扣可用庫存
+func (ctrl *SagaController) reserveStockWithCache(ctx context.Context, productID string, quantity int) error {
+	stockKey := "{product:" + productID + "}:stock"
+	reservedKey := "{product:" + productID + "}:reserved"
+
+	// 1. 執行 Lua 預留腳本
+	res, err := orderData.ReserveScript.Run(ctx, ctrl.redisClient, []string{stockKey, reservedKey}, quantity).Result()
+	if err != nil {
+		return fmt.Errorf("failed to execute reserve Lua script: %w", err)
+	}
+
+	status := res.(int64)
+	if status == 1 {
+		return nil // 預留成功
+	}
+	if status == 0 {
+		return errors.New("insufficient stock in cache") // 庫存不足
+	}
+
+	// status == -1: 快取未命中，需要從 DB 載入 (DCL) 並重試
+	return ctrl.loadAndRetryReserve(ctx, productID, quantity)
+}
+
+// loadAndRetryReserve 分散式鎖定從資料庫載入庫存快取並重試 Lua 預留
+func (ctrl *SagaController) loadAndRetryReserve(ctx context.Context, productID string, quantity int) error {
+	lockKey := "lock:product:" + productID
+	mutex := ctrl.rs.NewMutex(lockKey, redsync.WithExpiry(time.Second*5))
+	if err := mutex.LockContext(ctx); err != nil {
+		return fmt.Errorf("failed to acquire lock for loading stock: %w", err)
+	}
+	defer mutex.UnlockContext(ctx)
+
+	// 雙重檢查：再次呼叫 Lua 預留腳本
+	stockKey := "{product:" + productID + "}:stock"
+	reservedKey := "{product:" + productID + "}:reserved"
+	res, err := orderData.ReserveScript.Run(ctx, ctrl.redisClient, []string{stockKey, reservedKey}, quantity).Result()
+	if err == nil {
+		status := res.(int64)
+		if status == 1 {
+			return nil
+		}
+		if status == 0 {
+			return errors.New("insufficient stock in cache")
+		}
+	}
+
+	// 依舊未命中，從 DB 查詢
+	inv, err := ctrl.productRepo.GetStock(ctx, productID)
+	if err != nil {
+		// DB 亦無此商品，快取空值 "NULL" 5 分鐘防快取穿透
+		_ = ctrl.redisClient.Set(ctx, stockKey, "NULL", time.Minute*5).Err()
+		return fmt.Errorf("product not found in DB: %w", err)
+	}
+
+	// 依據是否為熱點商品，寫入快取並給予不同 TTL
+	var ttl time.Duration
+	if inv.IsHot {
+		jitter := time.Duration(rand.Intn(7200)) * time.Second
+		ttl = time.Hour*24 + jitter
+	} else {
+		ttl = time.Second * 60
+	}
+
+	if err := ctrl.redisClient.Set(ctx, stockKey, inv.Stock, ttl).Err(); err != nil {
+		return fmt.Errorf("failed to set stock cache: %w", err)
+	}
+	if err := ctrl.redisClient.Set(ctx, reservedKey, inv.ReservedStock, ttl).Err(); err != nil {
+		return fmt.Errorf("failed to set reserved stock cache: %w", err)
+	}
+
+	zap.L().Info("[Saga-DCL-Reserve] 從 MySQL 載入庫存至快取成功",
+		zap.String("productId", productID),
+		zap.Int("stock", inv.Stock),
+		zap.Duration("ttl", ttl),
+	)
+
+	// 再次執行 Lua 腳本
+	res, err = orderData.ReserveScript.Run(ctx, ctrl.redisClient, []string{stockKey, reservedKey}, quantity).Result()
+	if err != nil {
+		return fmt.Errorf("failed to retry reserve Lua script after loading: %w", err)
+	}
+
+	status := res.(int64)
+	if status == 1 {
+		return nil
+	}
+	if status == 0 {
+		return errors.New("insufficient stock")
+	}
+
+	return errors.New("unexpected state during cache reserve retry")
+}
+
+// releaseStockInCache 補償機制：釋放 Redis 中已預留的庫存
+func (ctrl *SagaController) releaseStockInCache(ctx context.Context, productID string, quantity int) error {
+	stockKey := "{product:" + productID + "}:stock"
+	reservedKey := "{product:" + productID + "}:reserved"
+
+	res, err := orderData.ReleaseScript.Run(ctx, ctrl.redisClient, []string{stockKey, reservedKey}, quantity).Result()
+	if err != nil {
+		zap.L().Error("failed to execute release Lua script", zap.String("productId", productID), zap.Error(err))
+		return err
+	}
+
+	status := res.(int64)
+	if status == 1 {
+		zap.L().Info("successfully released reserved stock in cache", zap.String("productId", productID), zap.Int("quantity", quantity))
+		return nil
+	}
+
+	zap.L().Warn("failed to release reserved stock in cache (insufficient reserved stock or cache expired)",
+		zap.String("productId", productID),
+		zap.Int64("status", status),
+	)
+	return nil
 }
