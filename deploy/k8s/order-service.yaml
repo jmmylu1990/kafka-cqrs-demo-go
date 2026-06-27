@@ -1,0 +1,85 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: order-service-config
+  namespace: default
+data:
+  order.yaml: |
+    server:
+      name: "order-service"
+      port: 8081
+    mysql:
+      host: "mysql-service"
+      port: 3306
+      user: "root"
+      password: "password"
+      dbname: "go_database"
+      maxOpenConns: 100
+      maxIdleConns: 20
+      connMaxLifetime: "1h"
+    redis:
+      host: "redis-service"
+      port: 6379
+      password: ""
+      db: 0
+      poolSize: 100
+      minIdleConns: 20
+    log:
+      level: "info"
+      filename: "logs/order-service.log"
+    kafka:
+      brokers: ["kafka-service:9092"]
+      topic: "order-events"
+      groupId: "order-group"
+    dtm:
+      server: "http://dtm-service:36789/api/dtmsvr"
+    telemetry:
+      jaegerEndpoint: "jaeger-service:4317"
+    scheduler:
+      instanceIndex: -1
+      instanceCount: 2
+      batchSize: 500
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: order-service-service
+  namespace: default
+spec:
+  type: NodePort
+  ports:
+    - port: 8081
+      targetPort: 8081
+      nodePort: 30081
+  selector:
+    app: order-service
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: order-service
+  namespace: default
+spec:
+  serviceName: order-service-service
+  replicas: 2
+  selector:
+    matchLabels:
+      app: order-service
+  template:
+    metadata:
+      labels:
+        app: order-service
+    spec:
+      containers:
+        - name: order-service
+          image: order-service:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8081
+          volumeMounts:
+            - name: config-volume
+              mountPath: /app/configs
+      volumes:
+        - name: config-volume
+          configMap:
+            name: order-service-config

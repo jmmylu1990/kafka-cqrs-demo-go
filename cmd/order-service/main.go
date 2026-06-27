@@ -5,6 +5,8 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"os"
+	"strings"
 	"time"
 
 	"github.com/hibiken/asynq"
@@ -33,6 +35,26 @@ func main() {
 	cfg, err := config.LoadConfiguration(*configPath)
 	if err != nil {
 		log.Fatalf("failed to load configuration: %v", err)
+	}
+
+	// 1.1 若 InstanceIndex 為 -1 且處於 K8s StatefulSet 環境中，自動從 Hostname 解析 Pod 序號
+	if cfg.Scheduler.InstanceIndex == -1 {
+		if hostname, err := os.Hostname(); err == nil {
+			lastDash := strings.LastIndex(hostname, "-")
+			if lastDash != -1 && lastDash < len(hostname)-1 {
+				var index int
+				if n, fmtErr := fmt.Sscanf(hostname[lastDash+1:], "%d", &index); fmtErr == nil && n == 1 {
+					cfg.Scheduler.InstanceIndex = index
+					log.Printf("[StatefulSet] 偵測到運行於 K8s 叢集環境中，依據主機名 %s 自動將 InstanceIndex 設定為 %d\n", hostname, index)
+				} else {
+					cfg.Scheduler.InstanceIndex = 0
+				}
+			} else {
+				cfg.Scheduler.InstanceIndex = 0
+			}
+		} else {
+			cfg.Scheduler.InstanceIndex = 0
+		}
 	}
 
 	// 2. 初始化日誌模組

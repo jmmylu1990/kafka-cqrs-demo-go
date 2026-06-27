@@ -37,6 +37,6 @@ telemetry:
   jaegerEndpoint: "127.0.0.1:4317"
 
 scheduler:
-  instanceIndex: 0
+  instanceIndex: -1
   instanceCount: 1
   batchSize: 500

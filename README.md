@@ -43,6 +43,9 @@
 │   ├── db-seed         # 資料庫自動遷移與種子資料預熱入口
 │   └── order-service   # 訂單微服務主入口 (API、Asynq Worker、Kafka 消費者與排程)
 ├── configs             # 組態設定目錄 (YAML)
+├── deploy              # 部署描述目錄
+│   └── k8s             # Kubernetes 宣告式部署資源清單
+├── Dockerfile          # 訂單微服務多階段建置 Dockerfile
 ├── docker-compose.yml  # 本地基礎設施容器設定
 ├── go.mod
 ├── go.sum
@@ -328,5 +331,42 @@ go run cmd/order-service/main.go
 * **Grafana Dashboard**：[http://localhost:3001](http://localhost:3001) (查看高併發 QPS、響應延遲與業務吞吐大面板，登入帳密 `admin / admin`)
 * **Jaeger Tracing WebUI**：[http://localhost:16686](http://localhost:16686) (查看全鏈路分散式追蹤)
 * **Kafka-UI**：[http://localhost:8080](http://localhost:8080) (監控 Kafka Topics、Brokers 與 Partitions)
+
+---
+
+## Kubernetes (K8s) 部署與分流驗證
+
+本專案支援將微服務與所有基礎設施完整部署至 Kubernetes 叢集中。
+
+### 1. 建置訂單服務映像檔
+在專案根目錄下，使用 `Dockerfile` 編譯映像檔：
+```bash
+docker build -t order-service:latest .
+```
+> [!NOTE]
+> 如果您是在 Minikube 環境中測試，請先切換 Docker 環境或直接將映像檔載入 Minikube 中：
+> `minikube image load order-service:latest`
+
+### 2. 部署微服務基礎設施
+在 `deploy/k8s/` 目錄下部署 MySQL, Redis, Zookeeper, Kafka, DTM 與 Jaeger：
+```bash
+kubectl apply -f deploy/k8s/infrastructure.yaml
+```
+
+### 3. 部署訂單微服務 (StatefulSet)
+一鍵啟動 ConfigMap、訂單服務與 NodePort 服務發現：
+```bash
+kubectl apply -f deploy/k8s/order-service.yaml
+```
+
+### 4. 驗證水平分流 (Sharding)
+本系統的 StatefulSet 副本數預設設定為 2。
+啟動後，請觀察 Pod 的日誌：
+```bash
+kubectl logs order-service-0 | grep StatefulSet
+kubectl logs order-service-1 | grep StatefulSet
+```
+您將會看見 Pod-0 與 Pod-1 分別檢測到當前的 Hostname，並將 `InstanceIndex` 自動設為 `0` 與 `1`！這代表兩台機器將自動在 K8s 中並行且互斥地分區處理 MySQL 的 Outbox 資料，無需手動修改任何設定檔。
+
 
 
