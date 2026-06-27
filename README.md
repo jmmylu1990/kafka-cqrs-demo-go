@@ -324,6 +324,8 @@ go run cmd/order-service/main.go
 
 ## 可觀測性監控 Dashboard
 
+* **Prometheus Metrics**：[http://localhost:9091](http://localhost:9091) (監控指標採集 Target 狀態)
+* **Grafana Dashboard**：[http://localhost:3001](http://localhost:3001) (查看高併發 QPS、響應延遲與業務吞吐大面板，登入帳密 `admin / admin`)
 * **Jaeger Tracing WebUI**：[http://localhost:16686](http://localhost:16686) (查看全鏈路分散式追蹤)
 * **Kafka-UI**：[http://localhost:8080](http://localhost:8080) (監控 Kafka Topics、Brokers 與 Partitions)
 

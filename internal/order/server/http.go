@@ -2,6 +2,7 @@ package server
 
 import (
 	"github.com/gin-gonic/gin"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/vanliou/kafka-cqrs-demo-go/internal/order/controller"
 )
 
@@ -12,7 +13,11 @@ func InitHTTPServer(
 	dlqCtrl *controller.DlqController,
 ) *gin.Engine {
 	router := gin.Default()
+	router.Use(MetricsMiddleware())
 	router.Use(TracingMiddleware("order-service"))
+
+	// 暴露 Prometheus 監控指標拉取接口
+	router.GET("/metrics", gin.WrapH(promhttp.Handler()))
 
 	// 註冊 API 路由組，全權委派給 Controller 層
 	api := router.Group("/api")

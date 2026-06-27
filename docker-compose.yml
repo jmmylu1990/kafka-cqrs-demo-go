@@ -96,9 +96,41 @@ services:
     networks:
       - go-network
 
+  # 監控指標收集 (Prometheus)
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: go-prometheus
+    restart: always
+    volumes:
+      - ./configs/prometheus.yml:/etc/prometheus/prometheus.yml
+    ports:
+      - "9091:9090"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks:
+      - go-network
+
+  # 監控可視化面板 (Grafana)
+  grafana:
+    image: grafana/grafana:latest
+    container_name: go-grafana
+    restart: always
+    ports:
+      - "3001:3000"
+    environment:
+      - GF_SECURITY_ADMIN_PASSWORD=admin
+      - GF_USERS_ALLOW_SIGN_UP=false
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./configs/grafana/datasources:/etc/grafana/provisioning/datasources
+      - ./configs/grafana/dashboards:/etc/grafana/provisioning/dashboards
+    networks:
+      - go-network
+
 volumes:
   mysql_data:
   redis_data:
+  grafana_data:
 
 networks:
   go-network:

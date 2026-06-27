@@ -56,6 +56,7 @@ func (s *OrderService) CreateOrder(ctx context.Context, req *biz.CreateOrderRequ
 
 	// 1. 在 Redis 進行原子庫存預留 (含冷熱快取載入與 DCL)
 	if err := s.reserveStockWithCache(ctx, req.ProductID, req.Quantity); err != nil {
+		telemetry.OrderCreatedTotal.WithLabelValues("failure").Inc()
 		return nil, fmt.Errorf("failed to reserve stock in cache: %w", err)
 	}
 
@@ -80,6 +81,7 @@ func (s *OrderService) CreateOrder(ctx context.Context, req *biz.CreateOrderRequ
 	if err != nil {
 		// 序列化失敗，執行 Redis 補償釋放
 		_ = s.ReleaseStockInCache(ctx, req.ProductID, req.Quantity)
+		telemetry.OrderCreatedTotal.WithLabelValues("failure").Inc()
 		return nil, fmt.Errorf("failed to marshal order created event: %w", err)
 	}
 
@@ -100,10 +102,12 @@ func (s *OrderService) CreateOrder(ctx context.Context, req *biz.CreateOrderRequ
 	if err := s.outboxRepo.Save(ctx, outbox); err != nil {
 		// MySQL 寫入失敗，執行 Redis 補償釋放
 		_ = s.ReleaseStockInCache(ctx, req.ProductID, req.Quantity)
+		telemetry.OrderCreatedTotal.WithLabelValues("failure").Inc()
 		return nil, fmt.Errorf("failed to save outbox event: %w", err)
 	}
 
 	zap.L().Info("[Outbox] 下單成功，快取已扣減且已寫入可靠發件箱", zap.String("orderId", orderID), zap.String("productId", req.ProductID))
+	telemetry.OrderCreatedTotal.WithLabelValues("success").Inc()
 
 	// 4. 返回商業 DTO 回應
 	return &biz.CreateOrderResponse{

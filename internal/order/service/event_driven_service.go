@@ -108,10 +108,12 @@ func (s *OrderService) PayOrderEventDriven(ctx context.Context, orderID string, 
 
 	if err != nil {
 		zap.L().Warn("[EventDriven-Pay] 錢包付款失敗，本地事務已回滾", zap.String("orderId", orderID), zap.Error(err))
+		telemetry.OrderPaidTotal.WithLabelValues("failure").Inc()
 		return err
 	}
 
 	zap.L().Info("[EventDriven-Pay] 錢包付款成功，本地事務已提交且已雙寫發件箱", zap.String("orderId", orderID))
+	telemetry.OrderPaidTotal.WithLabelValues("success").Inc()
 	return nil
 }
 

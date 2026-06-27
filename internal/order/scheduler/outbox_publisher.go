@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/segmentio/kafka-go"
+	"github.com/vanliou/kafka-cqrs-demo-go/internal/common/telemetry"
 	"github.com/vanliou/kafka-cqrs-demo-go/internal/order/biz"
 	"go.uber.org/zap"
 )
@@ -111,6 +112,7 @@ func (p *OutboxPublisher) publishPendingEvents(ctx context.Context) {
 		if updateErr := p.outboxRepo.BulkUpdateStatus(ctx, ids, "PENDING", err.Error()); updateErr != nil {
 			zap.L().Error("[OutboxPublisher] failed to bulk update outbox status for failure", zap.Error(updateErr))
 		}
+		telemetry.OutboxProcessedTotal.WithLabelValues("failure").Add(float64(len(events)))
 		return
 	}
 
@@ -120,4 +122,5 @@ func (p *OutboxPublisher) publishPendingEvents(ctx context.Context) {
 	} else {
 		zap.L().Info("[OutboxPublisher] batch events successfully published to Kafka", zap.Int("count", len(events)))
 	}
+	telemetry.OutboxProcessedTotal.WithLabelValues("success").Add(float64(len(events)))
 }
