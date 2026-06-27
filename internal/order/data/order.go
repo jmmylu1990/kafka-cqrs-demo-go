@@ -175,3 +175,33 @@ func (r *productRepoImpl) ReleaseStockSync(ctx context.Context, productID string
 		return nil
 	})
 }
+
+// ConfirmReservedStockSync 同步於 DB 中將預留庫存確認扣減，更新狀態為 COMPLETED (本地事務)
+func (r *productRepoImpl) ConfirmReservedStockSync(ctx context.Context, productID string, quantity int, orderID string) error {
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// 1. 扣減預留庫存 (此時 stock 已經在 Reserve 階段扣減，故僅需減少 reserved_stock)
+		result := tx.Model(&db.Inventory{}).
+			Where("product_id = ? AND reserved_stock >= ?", productID, quantity).
+			UpdateColumn("reserved_stock", gorm.Expr("reserved_stock - ?", quantity))
+
+		if result.Error != nil {
+			return fmt.Errorf("failed to confirm reserved stock in db: %w", result.Error)
+		}
+		if result.RowsAffected == 0 {
+			return errors.New("insufficient reserved stock in DB to confirm")
+		}
+
+		// 2. 更新庫存預留明細狀態為 COMPLETED
+		err := tx.Model(&db.StockReservation{}).
+			Where("order_id = ? AND product_id = ?", orderID, productID).
+			Updates(map[string]interface{}{
+				"status":      "COMPLETED",
+				"update_time": time.Now(),
+			}).Error
+		if err != nil {
+			return fmt.Errorf("failed to update stock reservation status: %w", err)
+		}
+
+		return nil
+	})
+}

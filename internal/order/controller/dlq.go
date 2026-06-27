@@ -72,6 +72,7 @@ func (ctrl *DlqController) ReprocessDlqMessage(c *gin.Context) {
 
 	// 2. 重新投遞到 Kafka (利用 ID 作為 message key 保證順序性)
 	msg := kafka.Message{
+		Topic: dlqMsg.Topic,
 		Key:   []byte(dlqMsg.ID),
 		Value: []byte(dlqMsg.MessageContent),
 		Time:  time.Now(),

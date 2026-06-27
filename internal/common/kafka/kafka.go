@@ -40,44 +40,43 @@ func InitKafkaTopic(cfg *config.KafkaConfiguration) error {
 
 	// 檢查 topic 是否已存在
 	partitions, err := conn.ReadPartitions()
-	topicExists := false
+	existingTopics := make(map[string]bool)
 	if err == nil {
 		for _, p := range partitions {
-			if p.Topic == cfg.Topic {
-				topicExists = true
-				break
-			}
+			existingTopics[p.Topic] = true
 		}
 	}
 
-	if topicExists {
-		zap.L().Info("Kafka topic already exists", zap.String("topic", cfg.Topic))
-		return nil
+	targetTopics := []string{cfg.Topic, "payment-events"}
+	var topicConfigs []kafka.TopicConfig
+
+	for _, name := range targetTopics {
+		if !existingTopics[name] {
+			topicConfigs = append(topicConfigs, kafka.TopicConfig{
+				Topic:             name,
+				NumPartitions:     1,
+				ReplicationFactor: 1,
+			})
+		}
 	}
 
-	// 建立 topic 配置，此處為了簡單起見預設設定為 1 partition 和 1 replication factor
-	topicConfigs := []kafka.TopicConfig{
-		{
-			Topic:             cfg.Topic,
-			NumPartitions:     1,
-			ReplicationFactor: 1,
-		},
+	if len(topicConfigs) > 0 {
+		err = controllerConn.CreateTopics(topicConfigs...)
+		if err != nil {
+			return fmt.Errorf("failed to create topics: %w", err)
+		}
+		zap.L().Info("successfully created Kafka topics", zap.Any("topics", targetTopics))
+	} else {
+		zap.L().Info("all required Kafka topics already exist")
 	}
 
-	err = controllerConn.CreateTopics(topicConfigs...)
-	if err != nil {
-		return fmt.Errorf("failed to create topic %s: %w", cfg.Topic, err)
-	}
-
-	zap.L().Info("successfully created Kafka topic", zap.String("topic", cfg.Topic))
 	return nil
 }
 
-// NewKafkaWriter 宣告一個 Kafka Writer 實體 (生產者)
+// NewKafkaWriter 宣告一個 Kafka Writer 實體 (生產者，支援動態 Topic)
 func NewKafkaWriter(cfg *config.KafkaConfiguration) *kafka.Writer {
 	return &kafka.Writer{
 		Addr:         kafka.TCP(cfg.Brokers...),
-		Topic:        cfg.Topic,
 		Balancer:     &kafka.LeastBytes{},
 		WriteTimeout: 10 * time.Second,
 		ReadTimeout:  10 * time.Second,
@@ -91,6 +90,19 @@ func NewKafkaReader(cfg *config.KafkaConfiguration) *kafka.Reader {
 		Brokers:        cfg.Brokers,
 		GroupID:        cfg.GroupID,
 		Topic:          cfg.Topic,
+		MinBytes:       10e3, // 10KB
+		MaxBytes:       10e6, // 10MB
+		CommitInterval: 1 * time.Second,
+		StartOffset:    kafka.FirstOffset, // 從最早的地方開始讀取
+	})
+}
+
+// NewKafkaReaderForTopic 宣告一個指定 Topic 的 Kafka Reader 實體 (消費者)
+func NewKafkaReaderForTopic(cfg *config.KafkaConfiguration, topic string) *kafka.Reader {
+	return kafka.NewReader(kafka.ReaderConfig{
+		Brokers:        cfg.Brokers,
+		GroupID:        cfg.GroupID + "-" + topic,
+		Topic:          topic,
 		MinBytes:       10e3, // 10KB
 		MaxBytes:       10e6, // 10MB
 		CommitInterval: 1 * time.Second,

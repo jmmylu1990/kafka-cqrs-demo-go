@@ -2,6 +2,7 @@ package biz
 
 import (
 	"context"
+	"time"
 
 	"github.com/vanliou/kafka-cqrs-demo-go/internal/common/db"
 )
@@ -21,6 +22,7 @@ type ProductRepo interface {
 	ListAll(ctx context.Context) ([]*db.Inventory, error)
 	ReserveStockSync(ctx context.Context, productID string, quantity int, orderID string) error
 	ReleaseStockSync(ctx context.Context, productID string, quantity int, orderID string) error
+	ConfirmReservedStockSync(ctx context.Context, productID string, quantity int, orderID string) error
 }
 
 // OutboxRepo 定義可靠發件箱資料庫存取介面
@@ -50,4 +52,15 @@ type ProductStockResponse struct {
 	ProductID     string `json:"productId"`
 	Stock         int    `json:"stock"`
 	ReservedStock int    `json:"reservedStock"`
+}
+
+// PaymentSuccessEvent 支付成功事件定義 (事件驅動模式 Flow 3)
+type PaymentSuccessEvent struct {
+	OrderID     string    `json:"orderId"`
+	ProductID   string    `json:"productId"`
+	Quantity    int       `json:"quantity"`
+	Price       int64     `json:"price"`
+	UserID      string    `json:"userId"`
+	Timestamp   time.Time `json:"timestamp"`
+	Traceparent string    `json:"traceparent"`
 }

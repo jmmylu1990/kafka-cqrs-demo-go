@@ -251,6 +251,56 @@ go run cmd/order-service/main.go
 
 ---
 
+### 案例六：事件驅動編排式下單與支付分離（Flow 3）
+* **測試目的**：驗證將「下單」與「支付」完全解耦之非同步編排式資料流。下單後訂單呈 `PENDING_PAYMENT` 狀態，付款後非同步扣減錢包餘額並透過 Kafka 事件非同步更新訂單狀態為 `PAID`、扣減預留庫存。
+* **操作流程（正常結帳）**：
+  1. 發送事件驅動下單請求：
+     ```bash
+     curl -X POST http://localhost:8081/api/orders/event-driven \
+       -H "Content-Type: application/json" \
+       -d '{"productId": "PROD-001", "quantity": 2, "price": 100, "userId": "USER-001"}'
+     ```
+  2. 觀察回應，獲取訂單 ID，且狀態為 `PENDING_PAYMENT`。
+  3. 立刻查詢該商品之庫存（可用庫存應減少 2，預留庫存增加 2）：
+     ```bash
+     curl http://localhost:8081/api/products/PROD-001/stock
+     ```
+  4. 呼叫付款 API 執行付款：
+     ```bash
+     curl -X POST http://localhost:8081/api/payments/pay \
+       -H "Content-Type: application/json" \
+       -d '{"orderId": "{orderId}", "userId": "USER-001"}'
+     ```
+  5. 靜待 1 秒後，查詢訂單詳情：
+     ```bash
+     curl http://localhost:8081/api/orders/{orderId}
+     ```
+  6. 再次查詢該商品庫存（預留庫存應清零，可用庫存維持扣減後狀態）：
+     ```bash
+     curl http://localhost:8081/api/products/PROD-001/stock
+     ```
+* **操作流程（餘額不足）**：
+  1. 發送高單價下單請求（總價超出 USER-001 之錢包餘額 1000 元，如 price 設定為 200000 也就是 2000 元）：
+     ```bash
+     curl -X POST http://localhost:8081/api/orders/event-driven \
+       -H "Content-Type: application/json" \
+       -d '{"productId": "PROD-001", "quantity": 1, "price": 200000, "userId": "USER-001"}'
+     ```
+  2. 呼叫付款 API：
+     ```bash
+     curl -X POST http://localhost:8081/api/payments/pay \
+       -H "Content-Type: application/json" \
+       -d '{"orderId": "{orderId}", "userId": "USER-001"}'
+     ```
+  3. 付款 API 應立即回傳失敗：`{"error":"insufficient wallet balance"}`。
+* **預期日誌與狀態**：
+  1. 下單後，`OrderEventConsumer` 消費 `order-events`，於 MySQL 建立訂單，商品 `stock` 扣減，`reserved_stock` 增加。
+  2. 付款時，`PayOrderEventDriven` 扣除餘額，雙寫 `t_wallet_transaction` 與 `t_outbox`（Topic: `payment-events`）。
+  3. `PaymentEventConsumer` 消費 `payment-events`，呼叫 `ProcessPaymentSuccess` 更新訂單為 `PAID`，將 DB 與 Redis 快取之預留庫存核銷，更新預留明細為 `COMPLETED`。
+  4. 餘額不足時付款交易失敗，訂單保持 `PENDING_PAYMENT` 直至超時自癒排程觸發將其取消並退回庫存。
+
+---
+
 ### 案例五：併發合併與順序路由壓測（壓力測試）
 * **測試目的**：驗證 Singleflight 在快取擊穿時的併發合併效果，以及 Kafka Partition Key 能保證商品操作順序性且無資料庫行鎖競爭。
 * **操作流程**：

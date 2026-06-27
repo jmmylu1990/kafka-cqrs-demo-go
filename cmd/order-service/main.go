@@ -103,6 +103,10 @@ func main() {
 	defer kafkaReader.Close()
 	zap.L().Info("kafka reader successfully initialized!")
 
+	paymentKafkaReader := commonKafka.NewKafkaReaderForTopic(&cfg.Kafka, "payment-events")
+	defer paymentKafkaReader.Close()
+	zap.L().Info("payment events kafka reader successfully initialized!")
+
 	// 5.2 初始化 Asynq Client
 	asynqOpt := commonAsynq.NewRedisClientOpt(&cfg.Redis)
 	asynqClient := asynq.NewClient(asynqOpt)
@@ -113,7 +117,7 @@ func main() {
 	orderRepo := orderData.NewOrderRepo(database)
 	productRepo := orderData.NewProductRepo(database)
 	outboxRepo := orderData.NewOutboxRepo(database)
-	orderSvc := orderService.NewOrderService(orderRepo, productRepo, outboxRepo, redisClient, rs)
+	orderSvc := orderService.NewOrderService(orderRepo, productRepo, outboxRepo, redisClient, rs, database)
 	orderCtrl := orderController.NewOrderController(orderSvc, asynqClient)
 	sagaCtrl := orderController.NewSagaController(database, cfg.Dtm.Server, asynqClient, redisClient, rs, productRepo)
 	dlqCtrl := orderController.NewDlqController(database, kafkaWriter)
@@ -156,6 +160,12 @@ func main() {
 	consumerCtx, cancelConsumer := context.WithCancel(context.Background())
 	defer cancelConsumer()
 	go eventConsumer.Start(consumerCtx)
+
+	// 6.3.1 啟動背景 Kafka 支付成功消費者 (Choreography Flow 3)
+	paymentConsumer := server.NewPaymentEventConsumer(paymentKafkaReader, orderSvc, database)
+	payConsumerCtx, cancelPayConsumer := context.WithCancel(context.Background())
+	defer cancelPayConsumer()
+	go paymentConsumer.Start(payConsumerCtx)
 
 	// 6.4 啟動背景庫存對帳與快取自癒排程 (每 10 秒對帳一次，以利展示效果)
 	reconciliationJob := scheduler.NewReconciliationJob(productRepo, redisClient, 10*time.Second)

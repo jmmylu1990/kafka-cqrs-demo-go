@@ -90,6 +90,7 @@ func (p *OutboxPublisher) publishPendingEvents(ctx context.Context) {
 		}
 
 		msg := kafka.Message{
+			Topic:   ev.Topic,
 			Key:     []byte(ev.MessageKey),
 			Value:   []byte(ev.Payload),
 			Headers: headers,

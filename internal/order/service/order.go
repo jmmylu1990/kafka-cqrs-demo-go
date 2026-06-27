@@ -18,6 +18,7 @@ import (
 	orderData "github.com/vanliou/kafka-cqrs-demo-go/internal/order/data"
 	"go.uber.org/zap"
 	"golang.org/x/sync/singleflight"
+	"gorm.io/gorm"
 )
 
 type OrderService struct {
@@ -26,6 +27,7 @@ type OrderService struct {
 	outboxRepo  biz.OutboxRepo
 	redisClient *redis.Client
 	rs          *redsync.Redsync
+	db          *gorm.DB
 	sfGroup     singleflight.Group
 }
 
@@ -36,6 +38,7 @@ func NewOrderService(
 	outboxRepo biz.OutboxRepo,
 	redisClient *redis.Client,
 	rs *redsync.Redsync,
+	database *gorm.DB,
 ) *OrderService {
 	return &OrderService{
 		orderRepo:   orderRepo,
@@ -43,6 +46,7 @@ func NewOrderService(
 		outboxRepo:  outboxRepo,
 		redisClient: redisClient,
 		rs:          rs,
+		db:          database,
 	}
 }
 

@@ -23,6 +23,10 @@ func InitHTTPServer(
 		api.GET("/products/:id/stock", orderCtrl.GetProductStock)
 		api.POST("/payment/refund-test", orderCtrl.RefundTest) // 臨時測試 API
 
+		// 事件驅動訂單 API (Flow 3)
+		api.POST("/orders/event-driven", orderCtrl.CreateOrderEventDriven)
+		api.POST("/payments/pay", orderCtrl.PayOrderEventDriven)
+
 		// DTM Saga 分散式交易 API
 		api.POST("/orders/saga", sagaCtrl.CreateOrderSaga) // 發起 Saga 結帳
 
