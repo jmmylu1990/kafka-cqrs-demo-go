@@ -14,6 +14,13 @@ type Configuration struct {
 	Kafka     KafkaConfiguration     `mapstructure:"kafka"`
 	Dtm       DtmConfiguration       `mapstructure:"dtm"`
 	Telemetry TelemetryConfiguration `mapstructure:"telemetry"`
+	Scheduler SchedulerConfiguration `mapstructure:"scheduler"`
+}
+
+type SchedulerConfiguration struct {
+	InstanceIndex int `mapstructure:"instanceIndex"`
+	InstanceCount int `mapstructure:"instanceCount"`
+	BatchSize     int `mapstructure:"batchSize"`
 }
 
 type TelemetryConfiguration struct {

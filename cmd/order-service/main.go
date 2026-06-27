@@ -150,13 +150,20 @@ func main() {
 	}
 
 	// 6.2 啟動背景可靠發件箱 Outbox Publisher
-	outboxPublisher := scheduler.NewOutboxPublisher(outboxRepo, kafkaWriter, rs, 500*time.Millisecond)
+	outboxPublisher := scheduler.NewOutboxPublisher(
+		outboxRepo,
+		kafkaWriter,
+		500*time.Millisecond,
+		cfg.Scheduler.InstanceIndex,
+		cfg.Scheduler.InstanceCount,
+		cfg.Scheduler.BatchSize,
+	)
 	publisherCtx, cancelPublisher := context.WithCancel(context.Background())
 	defer cancelPublisher()
 	go outboxPublisher.Start(publisherCtx)
 
 	// 6.3 啟動背景 Kafka 異步落庫消費者 (CQRS 讀端)
-	eventConsumer := server.NewOrderEventConsumer(kafkaReader, orderRepo, productRepo, database)
+	eventConsumer := server.NewOrderEventConsumer(kafkaReader, orderRepo, productRepo, database, redisClient)
 	consumerCtx, cancelConsumer := context.WithCancel(context.Background())
 	defer cancelConsumer()
 	go eventConsumer.Start(consumerCtx)

@@ -5,37 +5,46 @@ import (
 	"encoding/json"
 	"time"
 
-	"github.com/go-redsync/redsync/v4"
 	"github.com/segmentio/kafka-go"
 	"github.com/vanliou/kafka-cqrs-demo-go/internal/order/biz"
 	"go.uber.org/zap"
 )
 
 type OutboxPublisher struct {
-	outboxRepo  biz.OutboxRepo
-	kafkaWriter *kafka.Writer
-	rs          *redsync.Redsync
-	interval    time.Duration
+	outboxRepo    biz.OutboxRepo
+	kafkaWriter   *kafka.Writer
+	interval      time.Duration
+	instanceIndex int
+	instanceCount int
+	batchSize     int
 }
 
-// NewOutboxPublisher 建立可靠發件箱背景發送排程器
+// NewOutboxPublisher 建立可靠發件箱背景發送排程器 (支援批次處理與餘數分區發送)
 func NewOutboxPublisher(
 	outboxRepo biz.OutboxRepo,
 	kafkaWriter *kafka.Writer,
-	rs *redsync.Redsync,
 	interval time.Duration,
+	instanceIndex int,
+	instanceCount int,
+	batchSize int,
 ) *OutboxPublisher {
 	return &OutboxPublisher{
-		outboxRepo:  outboxRepo,
-		kafkaWriter: kafkaWriter,
-		rs:          rs,
-		interval:    interval,
+		outboxRepo:    outboxRepo,
+		kafkaWriter:   kafkaWriter,
+		interval:      interval,
+		instanceIndex: instanceIndex,
+		instanceCount: instanceCount,
+		batchSize:     batchSize,
 	}
 }
 
 // Start 啟動背景發送排程
 func (p *OutboxPublisher) Start(ctx context.Context) {
-	zap.L().Info("OutboxPublisher background worker successfully started...")
+	zap.L().Info("OutboxPublisher background worker successfully started...",
+		zap.Int("instanceIndex", p.instanceIndex),
+		zap.Int("instanceCount", p.instanceCount),
+		zap.Int("batchSize", p.batchSize),
+	)
 
 	ticker := time.NewTicker(p.interval)
 	defer ticker.Stop()
@@ -52,21 +61,10 @@ func (p *OutboxPublisher) Start(ctx context.Context) {
 }
 
 func (p *OutboxPublisher) publishPendingEvents(ctx context.Context) {
-	// 1. 搶佔分散式鎖以防多台伺服器部署時重複發送事件
-	lockKey := "lock:scheduler:outbox"
-	mutex := p.rs.NewMutex(lockKey, redsync.WithExpiry(time.Second*5))
-	if err := mutex.LockContext(ctx); err != nil {
-		// 搶鎖失敗，表示別的節點正在發送，直接跳過本輪
-		return
-	}
-	defer func() {
-		_, _ = mutex.UnlockContext(ctx)
-	}()
-
-	// 2. 撈取 pending 事件（批次撈取 20 條）
-	events, err := p.outboxRepo.GetPendingEvents(ctx, 20)
+	// 1. 撈取分區 pending 事件（批次撈取）
+	events, err := p.outboxRepo.GetPendingEventsSharded(ctx, p.instanceIndex, p.instanceCount, p.batchSize)
 	if err != nil {
-		zap.L().Error("[OutboxPublisher] failed to query pending events", zap.Error(err))
+		zap.L().Error("[OutboxPublisher] failed to query pending sharded events", zap.Error(err))
 		return
 	}
 
@@ -74,10 +72,18 @@ func (p *OutboxPublisher) publishPendingEvents(ctx context.Context) {
 		return
 	}
 
-	zap.L().Info("[OutboxPublisher] 搶鎖成功，開始處理發件箱事件...", zap.Int("count", len(events)))
+	zap.L().Info("[OutboxPublisher] 掃描到分區發件箱事件，開始批次處理...",
+		zap.Int("count", len(events)),
+		zap.Int("instanceIndex", p.instanceIndex),
+	)
 
-	// 3. 逐條發送至 Kafka 並更新狀態
-	for _, ev := range events {
+	// 2. 構建批次 Kafka 訊息
+	msgs := make([]kafka.Message, 0, len(events))
+	ids := make([]string, len(events))
+
+	for i, ev := range events {
+		ids[i] = ev.ID
+
 		var headers []kafka.Header
 		var eventMap map[string]interface{}
 		if err := json.Unmarshal([]byte(ev.Payload), &eventMap); err == nil {
@@ -89,42 +95,29 @@ func (p *OutboxPublisher) publishPendingEvents(ctx context.Context) {
 			}
 		}
 
-		msg := kafka.Message{
+		msgs = append(msgs, kafka.Message{
 			Topic:   ev.Topic,
 			Key:     []byte(ev.MessageKey),
 			Value:   []byte(ev.Payload),
 			Headers: headers,
-		}
+		})
+	}
 
-		// 發送訊息
-		err := p.kafkaWriter.WriteMessages(ctx, msg)
-		ev.UpdateTime = time.Now()
-
-		if err != nil {
-			ev.RetryCount++
-			ev.ErrorMessage = err.Error()
-			if ev.RetryCount >= 3 {
-				ev.Status = "FAILED"
-				zap.L().Error("[OutboxPublisher] event failed permanently after 3 retries",
-					zap.String("id", ev.ID), zap.Error(err),
-				)
-			} else {
-				zap.L().Warn("[OutboxPublisher] failed to publish event, will retry",
-					zap.String("id", ev.ID), zap.Int("retryCount", ev.RetryCount), zap.Error(err),
-				)
-			}
-		} else {
-			// 發送成功
-			ev.Status = "PROCESSED"
-			ev.ErrorMessage = ""
-			zap.L().Info("[OutboxPublisher] event successfully published to Kafka", zap.String("id", ev.ID))
+	// 3. 管道化（Pipelining）批次發送至 Kafka
+	err = p.kafkaWriter.WriteMessages(ctx, msgs...)
+	if err != nil {
+		zap.L().Error("[OutboxPublisher] failed to publish batch to Kafka, trigger batch retry", zap.Error(err))
+		// 批次投遞失敗：批次遞增重試次數 (當 retry_count >= 3 自動標記為 FAILED)
+		if updateErr := p.outboxRepo.BulkUpdateStatus(ctx, ids, "PENDING", err.Error()); updateErr != nil {
+			zap.L().Error("[OutboxPublisher] failed to bulk update outbox status for failure", zap.Error(updateErr))
 		}
+		return
+	}
 
-		// 將結果更新回資料庫
-		if updateErr := p.outboxRepo.Update(ctx, ev); updateErr != nil {
-			zap.L().Error("[OutboxPublisher] failed to update event status in DB",
-				zap.String("id", ev.ID), zap.Error(updateErr),
-			)
-		}
+	// 4. 批次更新為已處理 PROCESSED
+	if updateErr := p.outboxRepo.BulkUpdateStatus(ctx, ids, "PROCESSED", ""); updateErr != nil {
+		zap.L().Error("[OutboxPublisher] failed to bulk update outbox status for success", zap.Error(updateErr))
+	} else {
+		zap.L().Info("[OutboxPublisher] batch events successfully published to Kafka", zap.Int("count", len(events)))
 	}
 }

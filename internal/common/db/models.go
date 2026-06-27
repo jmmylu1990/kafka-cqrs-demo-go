@@ -114,10 +114,10 @@ type Outbox struct {
 	Topic        string    `gorm:"column:topic;type:varchar(128);not null" json:"topic"`
 	MessageKey   string    `gorm:"column:message_key;type:varchar(128);not null" json:"messageKey"` // 訊息分區 Key (例如 orderId)
 	Payload      string    `gorm:"column:payload;type:text;not null" json:"payload"`                // 訊息的 JSON 內容
-	Status       string    `gorm:"column:status;type:varchar(32);not null" json:"status"`           // PENDING, PROCESSED, FAILED
+	Status       string    `gorm:"column:status;type:varchar(32);not null;index:idx_status_create,priority:1" json:"status"`           // PENDING, PROCESSED, FAILED
 	RetryCount   int       `gorm:"column:retry_count;not null;default:0" json:"retryCount"`
 	ErrorMessage string    `gorm:"column:error_message;type:varchar(500)" json:"errorMessage"`
-	CreateTime   time.Time `gorm:"column:create_time;not null" json:"createTime"`
+	CreateTime   time.Time `gorm:"column:create_time;not null;index:idx_status_create,priority:2" json:"createTime"`
 	UpdateTime   time.Time `gorm:"column:update_time;not null" json:"updateTime"`
 }
 

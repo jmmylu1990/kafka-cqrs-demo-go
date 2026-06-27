@@ -54,7 +54,7 @@ func InitKafkaTopic(cfg *config.KafkaConfiguration) error {
 		if !existingTopics[name] {
 			topicConfigs = append(topicConfigs, kafka.TopicConfig{
 				Topic:             name,
-				NumPartitions:     1,
+				NumPartitions:     3,
 				ReplicationFactor: 1,
 			})
 		}

@@ -35,3 +35,8 @@ dtm:
 
 telemetry:
   jaegerEndpoint: "127.0.0.1:4317"
+
+scheduler:
+  instanceIndex: 0
+  instanceCount: 1
+  batchSize: 500

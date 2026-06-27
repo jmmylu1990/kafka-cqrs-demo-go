@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
+	"github.com/redis/go-redis/v9"
 	"github.com/segmentio/kafka-go"
 	"github.com/vanliou/kafka-cqrs-demo-go/internal/common/db"
 	"github.com/vanliou/kafka-cqrs-demo-go/internal/common/telemetry"
@@ -22,6 +24,7 @@ type OrderEventConsumer struct {
 	orderRepo   biz.OrderRepo
 	productRepo biz.ProductRepo
 	db          *gorm.DB
+	redisClient *redis.Client
 }
 
 // NewOrderEventConsumer 建立訂單事件消費者
@@ -30,12 +33,14 @@ func NewOrderEventConsumer(
 	orderRepo biz.OrderRepo,
 	productRepo biz.ProductRepo,
 	database *gorm.DB,
+	redisClient *redis.Client,
 ) *OrderEventConsumer {
 	return &OrderEventConsumer{
 		reader:      reader,
 		orderRepo:   orderRepo,
 		productRepo: productRepo,
 		db:          database,
+		redisClient: redisClient,
 	}
 }
 
@@ -169,17 +174,53 @@ func (c *OrderEventConsumer) Close() error {
 }
 
 func (c *OrderEventConsumer) processEvent(ctx context.Context, event *biz.OrderCreatedEvent) error {
-	// 模擬 DLQ 失敗 (當開啟 MockDLQFail 且商品為 PROD-DLQ-TEST 時)
+	redisKey := "processed:order:" + event.OrderID
+
+	// 1. 嘗試搶佔處理權 (NX = Not Exist, EX = Expire 30s)
+	success, err := c.redisClient.SetNX(ctx, redisKey, "processing", 30*time.Second).Result()
+	if err != nil {
+		zap.L().Warn("[Consumer-Deduplicate] failed to access redis, fallback to DB direct query", zap.Error(err))
+		// Redis 異常時，降級為直接查詢 DB 進行冪等檢查
+		_, errDB := c.orderRepo.FindByID(ctx, event.OrderID)
+		if errDB == nil {
+			zap.L().Info("[Consumer-Deduplicate] DB 查詢訂單已存在，直接跳過", zap.String("orderId", event.OrderID))
+			return nil
+		}
+	} else if !success {
+		// Key 已存在，獲取當前狀態
+		status, err := c.redisClient.Get(ctx, redisKey).Result()
+		if err == nil && status == "processed" {
+			zap.L().Info("[Consumer-Deduplicate] 檢測到重複消費事件，訂單已落庫，直接跳過", zap.String("orderId", event.OrderID))
+			return nil
+		}
+		return fmt.Errorf("order is being processed concurrently by another worker")
+	}
+
+	// 確保失敗時清理 Redis Key，讓重試機制能再次嘗試
+	var processSuccess bool
+	defer func() {
+		if !processSuccess {
+			c.redisClient.Del(ctx, redisKey)
+		}
+	}()
+
+	// 2. 模擬 DLQ 失敗 (當開啟 MockDLQFail 且商品為 PROD-DLQ-TEST 時)
 	if controller.MockDLQFail && event.ProductID == "PROD-DLQ-TEST" {
 		return fmt.Errorf("mock database deadlock error (DLQ test)")
 	}
 
-	// 1. 在 MySQL 中執行可用庫存與預留庫存的原子更新
+	// 3. 在 MySQL 中執行可用庫存與預留庫存的原子更新
 	if err := c.productRepo.ReserveStockSync(ctx, event.ProductID, event.Quantity, event.OrderID); err != nil {
+		if strings.Contains(err.Error(), "Duplicate entry") || strings.Contains(err.Error(), "1062") {
+			// DB 已經處理過此預留 (冪等防護)
+			c.redisClient.Set(ctx, redisKey, "processed", 24*time.Hour)
+			processSuccess = true
+			return nil
+		}
 		return err
 	}
 
-	// 2. 在 MySQL 中建立實體訂單紀錄
+	// 4. 在 MySQL 中建立實體訂單紀錄
 	order := &db.Order{
 		OrderID:    event.OrderID,
 		ProductID:  event.ProductID,
@@ -191,10 +232,19 @@ func (c *OrderEventConsumer) processEvent(ctx context.Context, event *biz.OrderC
 	}
 
 	if err := c.orderRepo.Create(ctx, order); err != nil {
+		// 如果訂單已存在 (防止與 ReserveStockSync 發生時間差或資料不一致)
+		if strings.Contains(err.Error(), "Duplicate entry") || strings.Contains(err.Error(), "1062") {
+			c.redisClient.Set(ctx, redisKey, "processed", 24*time.Hour)
+			processSuccess = true
+			return nil
+		}
 		// 訂單寫入失敗，必須回滾資料庫的庫存狀態，以維持資料庫端的一致性
 		_ = c.productRepo.ReleaseStockSync(ctx, event.ProductID, event.Quantity, event.OrderID)
 		return err
 	}
 
+	// 5. 落庫全部成功，更新狀態為 processed 並延長 TTL 至 24 小時
+	c.redisClient.Set(ctx, redisKey, "processed", 24*time.Hour)
+	processSuccess = true
 	return nil
 }

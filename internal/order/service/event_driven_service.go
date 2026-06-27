@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/vanliou/kafka-cqrs-demo-go/internal/common/db"
@@ -116,7 +117,37 @@ func (s *OrderService) PayOrderEventDriven(ctx context.Context, orderID string, 
 
 // ProcessPaymentSuccess 異步消費付款成功事件：更新訂單狀態為 PAID，並扣除 reserved_stock (最終一致性 Flow 3)
 func (s *OrderService) ProcessPaymentSuccess(ctx context.Context, event *biz.PaymentSuccessEvent) error {
-	// 1. 查詢訂單，驗證當前狀態
+	redisKey := "processed:payment:" + event.OrderID
+
+	// 1. 嘗試搶佔處理權 (NX = Not Exist, EX = Expire 30s)
+	success, err := s.redisClient.SetNX(ctx, redisKey, "processing", 30*time.Second).Result()
+	if err != nil {
+		zap.L().Warn("[Service-Deduplicate] failed to access redis for payment success, fallback to DB direct query", zap.Error(err))
+		// Redis 異常時，降級為直接查詢 DB 進行冪等檢查
+		order, errDB := s.orderRepo.FindByID(ctx, event.OrderID)
+		if errDB == nil && order.Status == "PAID" {
+			zap.L().Info("[Service-Deduplicate] DB 查詢訂單已是 PAID 狀態，直接跳過", zap.String("orderId", event.OrderID))
+			return nil
+		}
+	} else if !success {
+		// Key 已存在，獲取當前狀態
+		status, err := s.redisClient.Get(ctx, redisKey).Result()
+		if err == nil && status == "processed" {
+			zap.L().Info("[Service-Deduplicate] 檢測到重複付款事件，訂單已更新為 PAID，直接跳過", zap.String("orderId", event.OrderID))
+			return nil
+		}
+		return fmt.Errorf("payment success is being processed concurrently by another worker")
+	}
+
+	// 確保失敗時清理 Redis Key，讓重試機制能再次嘗試
+	var processSuccess bool
+	defer func() {
+		if !processSuccess {
+			s.redisClient.Del(ctx, redisKey)
+		}
+	}()
+
+	// 2. 查詢訂單，驗證當前狀態
 	order, err := s.orderRepo.FindByID(ctx, event.OrderID)
 	if err != nil {
 		return fmt.Errorf("failed to query order: %w", err)
@@ -125,6 +156,8 @@ func (s *OrderService) ProcessPaymentSuccess(ctx context.Context, event *biz.Pay
 	// 冪等性處理：若已是 PAID，則直接回傳成功
 	if order.Status == "PAID" {
 		zap.L().Info("[EventDriven-ProcessPay] 訂單已是 PAID 狀態，忽略重複處理", zap.String("orderId", event.OrderID))
+		s.redisClient.Set(ctx, redisKey, "processed", 24*time.Hour)
+		processSuccess = true
 		return nil
 	}
 
@@ -134,11 +167,21 @@ func (s *OrderService) ProcessPaymentSuccess(ctx context.Context, event *biz.Pay
 
 	// 2.1 更新訂單狀態為 PAID
 	if err := s.orderRepo.UpdateStatus(ctx, event.OrderID, "PAID", ""); err != nil {
+		if strings.Contains(err.Error(), "Duplicate entry") || strings.Contains(err.Error(), "1062") {
+			s.redisClient.Set(ctx, redisKey, "processed", 24*time.Hour)
+			processSuccess = true
+			return nil
+		}
 		return fmt.Errorf("failed to update order status: %w", err)
 	}
 
 	// 2.2 確認扣減預留庫存，將預留庫存扣減，並更新庫存預留明細為 COMPLETED
 	if err := s.productRepo.ConfirmReservedStockSync(ctx, event.ProductID, event.Quantity, event.OrderID); err != nil {
+		if strings.Contains(err.Error(), "Duplicate entry") || strings.Contains(err.Error(), "1062") {
+			s.redisClient.Set(ctx, redisKey, "processed", 24*time.Hour)
+			processSuccess = true
+			return nil
+		}
 		return fmt.Errorf("failed to confirm reserved stock: %w", err)
 	}
 
@@ -159,5 +202,7 @@ func (s *OrderService) ProcessPaymentSuccess(ctx context.Context, event *biz.Pay
 		}
 	}()
 
+	s.redisClient.Set(ctx, redisKey, "processed", 24*time.Hour)
+	processSuccess = true
 	return nil
 }

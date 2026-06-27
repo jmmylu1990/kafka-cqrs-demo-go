@@ -30,6 +30,8 @@ type OutboxRepo interface {
 	Save(ctx context.Context, outbox *db.Outbox) error
 	GetPendingEvents(ctx context.Context, limit int) ([]*db.Outbox, error)
 	Update(ctx context.Context, outbox *db.Outbox) error
+	GetPendingEventsSharded(ctx context.Context, instanceIndex, instanceCount, limit int) ([]*db.Outbox, error)
+	BulkUpdateStatus(ctx context.Context, ids []string, status string, errorMessage string) error
 }
 
 // CreateOrderRequest 建立訂單的請求結構體
